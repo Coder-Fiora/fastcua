@@ -45,35 +45,36 @@ def capture(region: Rect | None = None) -> Frame:
 
 
 def frontmost_window() -> tuple[Rect | None, dict]:
-    """Bounds (screen points) of the frontmost app's main on-screen window via CGWindowList.
+    """Bounds (screen points) + app info of the top on-screen layer-0 window via CGWindowList.
 
-    Does not require Accessibility permission. Returns (rect, info).
+    Queries WindowServer directly (unlike NSWorkspace.frontmostApplication(), which caches inside
+    CLI processes without a Cocoa runloop). Falls back to NSWorkspace only if no window is visible.
     """
     import Quartz
-    from AppKit import NSWorkspace
+    from AppKit import NSRunningApplication, NSWorkspace
 
-    app = NSWorkspace.sharedWorkspace().frontmostApplication()
-    if app is None:
-        return None, {}
-    pid = app.processIdentifier()
-    info = {"pid": pid, "app": str(app.localizedName() or ""), "bundle": str(app.bundleIdentifier() or "")}
     wins = Quartz.CGWindowListCopyWindowInfo(
         Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
         Quartz.kCGNullWindowID,
     ) or []
-    best, best_area = None, 0.0
     for w in wins:  # front-to-back order
-        if w.get("kCGWindowOwnerPID") != pid or w.get("kCGWindowLayer", 0) != 0:
+        if w.get("kCGWindowLayer", 0) != 0 or float(w.get("kCGWindowAlpha", 1.0)) <= 0:
             continue
         b = w.get("kCGWindowBounds") or {}
         rect = Rect(float(b.get("X", 0)), float(b.get("Y", 0)), float(b.get("Width", 0)), float(b.get("Height", 0)))
-        area = rect.w * rect.h
-        if area < 100 * 100:
+        if rect.w < 100 or rect.h < 100:
             continue
-        best, best_area = rect, area
-        info["window_title"] = str(w.get("kCGWindowName") or "")
-        break  # first (front-most) sizable window
-    return best, info
+        pid = int(w.get("kCGWindowOwnerPID") or 0)
+        ra = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid) if pid else None
+        app_name = str((ra.localizedName() if ra else None) or w.get("kCGWindowOwnerName") or "")
+        bundle = str((ra.bundleIdentifier() if ra else None) or "")
+        return rect, {"pid": pid, "app": app_name, "bundle": bundle, "window_title": str(w.get("kCGWindowName") or "")}
+
+    app = NSWorkspace.sharedWorkspace().frontmostApplication()
+    if app is None:
+        return None, {}
+    return None, {"pid": int(app.processIdentifier()), "app": str(app.localizedName() or ""),
+                  "bundle": str(app.bundleIdentifier() or "")}
 
 
 def capture_active_window(margin: float = 0) -> tuple[Frame, dict]:

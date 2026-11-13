@@ -5,11 +5,9 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 
-from AppKit import NSWorkspace
-
 from . import ax
 from .actions import Input
-from .capture import capture, monitors, virtual_screen
+from .capture import capture, frontmost_window, monitors, virtual_screen
 from .config import Config
 from .geometry import Rect
 from .grounding import Grounder, Hit, Perception
@@ -46,10 +44,8 @@ def _monitor_for(r: Rect) -> Rect:
 
 
 def _frontmost() -> tuple[str, str]:
-    app = NSWorkspace.sharedWorkspace().frontmostApplication()
-    if not app:
-        return "", ""
-    return str(app.localizedName() or ""), str(app.bundleIdentifier() or "")
+    _, info = frontmost_window()
+    return info.get("app", ""), info.get("bundle", "")
 
 
 class Agent:

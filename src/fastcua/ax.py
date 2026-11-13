@@ -11,7 +11,6 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator
 
 import ApplicationServices as AS
-from AppKit import NSWorkspace
 
 from .geometry import Rect
 
@@ -85,8 +84,9 @@ def _s(v) -> str:
 
 
 def frontmost_pid() -> int | None:
-    app = NSWorkspace.sharedWorkspace().frontmostApplication()
-    return int(app.processIdentifier()) if app else None
+    from .capture import frontmost_window
+    _, info = frontmost_window()
+    return info.get("pid")
 
 
 def app_element(pid: int):
