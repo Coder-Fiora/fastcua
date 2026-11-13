@@ -65,6 +65,8 @@ class Config:
     settle_ms: float = field(default_factory=lambda: _envf("SETTLE_MS", 75))
     poll_ms: float = 20
     diff_threshold: float = field(default_factory=lambda: _envf("DIFF_PIXELS", 2))  # changed thumbnail pixels
+    max_settle_s: float = field(default_factory=lambda: _envf("MAX_SETTLE", 1.2))
+    open_app_max_settle_s: float = field(default_factory=lambda: _envf("OPEN_APP_MAX_SETTLE", 2.0))
 
     # --- input ---
     click_hold_ms: float = field(default_factory=lambda: _envf("CLICK_HOLD_MS", 12))

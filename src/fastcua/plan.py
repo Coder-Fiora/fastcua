@@ -12,7 +12,7 @@ from . import vlm
 from .config import ModelEndpoint
 from .geometry import Frame
 
-ACTIONS = {"click", "double_click", "right_click", "type", "hotkey", "scroll", "open_app", "wait"}
+ACTIONS = {"click", "double_click", "right_click", "type", "hotkey", "scroll", "open_app", "wait", "wait_for"}
 
 
 @dataclass
@@ -85,15 +85,15 @@ status: "continue" = run steps then show me the new screen; "done" = task will b
 (or already complete with steps=[]); "fail" = impossible.
 
 step fields:
-  action: click | double_click | right_click | type | hotkey | scroll | open_app | wait
+  action: click | double_click | right_click | type | hotkey | scroll | open_app | wait | wait_for
   label:  EXACT visible text or accessible name of the target element (copy it verbatim). Omit for icon-only.
   target: short visual description of the target (always give it for click/type-into actions), e.g. "blue Save button bottom right"
   role:   optional: button | textfield | menuitem | checkbox | link | tab | cell
-  text:   text to type (type), or application name (open_app)
+  text:   text to type (type), app name (open_app), or timeout seconds (wait / wait_for)
   keys:   for hotkey, e.g. ["cmd","shift","n"] or ["return"]
   replace: true to replace existing content of a text field
   expect: postcondition checked after the step:
-          {"type":"text_appears","value":"..."} | {"type":"text_disappears","value":"..."} |
+          {"type":"text_appears","value":"...","timeout_s":5} | {"type":"text_disappears","value":"..."} |
           {"type":"changes"} | {"type":"none"}
   dangerous: true if irreversible (delete, send, pay, submit, purchase...)
 

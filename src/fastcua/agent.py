@@ -9,12 +9,12 @@ from . import ax
 from .actions import Input
 from .capture import capture, frontmost_window, monitors, virtual_screen
 from .config import Config
-from .geometry import Rect
+from .geometry import Frame, Rect
 from .grounding import Grounder, Hit, Perception
 from .plan import Planner, Step
 from .safety import Aborted, Safety, looks_dangerous
 from .skills import Anchor, Skill, SkillStep, SkillStore, fill, normalize_task, templatize
-from .stability import thumb, wait_change_and_settle
+from .stability import diff, thumb, wait_change_and_settle
 from .telemetry import RunLog
 
 PRESSABLE = {"AXButton", "AXMenuItem", "AXMenuBarItem", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
@@ -88,15 +88,73 @@ class Agent:
         if self.verbose:
             print(*a, flush=True)
 
-    def observe(self, fresh: bool = False, ax_on: bool = True, ocr_on: bool = False) -> Perception:
+    def observe(self, fresh: bool = False, ax_on: bool = True, ocr_on: bool = False,
+                ocr_accurate: bool | None = None) -> Perception:
         if fresh or self.perc is None:
-            self.perc = Perception(self.cfg).prefetch(ax_on=ax_on, ocr_on=ocr_on)
-        elif ax_on:
-            self.perc.ax_future()
+            self.perc = Perception(self.cfg).prefetch(ax_on=ax_on, ocr_on=False)
+            if ocr_on:
+                self.perc.ocr_future(accurate=ocr_accurate)
+        else:
+            if ax_on:
+                self.perc.ax_future()
+            if ocr_on:
+                self.perc.ocr_future(accurate=ocr_accurate)
         return self.perc
 
+    def _reuse_or_observe(self, wr_frame: Frame | None, region: Rect | None,
+                          *, ax_on: bool, ocr_on: bool, ocr_accurate: bool | None) -> Perception:
+        if wr_frame is not None and region is not None:
+            cur_rect, cur_info = frontmost_window()
+            if (cur_rect is not None
+                    and abs(cur_rect.x - region.x) < 1 and abs(cur_rect.y - region.y) < 1
+                    and abs(cur_rect.w - region.w) < 1 and abs(cur_rect.h - region.h) < 1):
+                cur_info["window_rect"] = cur_rect
+                p = Perception(self.cfg, frame=wr_frame, info=cur_info).prefetch(ax_on=ax_on, ocr_on=False)
+                if ocr_on:
+                    p.ocr_future(accurate=ocr_accurate)
+                self.perc = p
+                return p
+        return self.observe(fresh=True, ax_on=ax_on, ocr_on=ocr_on, ocr_accurate=ocr_accurate)
+
+    def _poll_for_text(
+        self,
+        val: str,
+        appear: bool,
+        timeout_s: float,
+        *,
+        initial: Perception | None = None,
+        ax_on: bool = True,
+        skip_initial: bool = False,
+    ) -> tuple[bool, Perception]:
+        from . import ocr
+        deadline = time.monotonic() + max(0.05, min(timeout_s, 30.0))
+        prev_ocr_t = thumb(initial.frame) if (skip_initial and initial is not None) else None
+        last_ocr_found = False
+        cur = None if skip_initial else initial
+        if skip_initial:
+            time.sleep(0.08)
+        while True:
+            if cur is None:
+                cur = Perception(self.cfg).prefetch(ax_on=ax_on, ocr_on=False)
+            found = cur.has_text(val, allow_ocr=False)
+            if not found:
+                cur_t = thumb(cur.frame)
+                if prev_ocr_t is None or diff(prev_ocr_t, cur_t) > self.cfg.diff_threshold:
+                    need_acc = self.cfg.ocr_accurate or not val.isascii()
+                    last_ocr_found = ocr.contains_text(cur.ocr_lines(accurate=need_acc), val)
+                    prev_ocr_t = cur_t
+                found = last_ocr_found
+            if (found if appear else not found):
+                return True, cur
+            if time.monotonic() >= deadline:
+                return False, cur
+            time.sleep(0.08)
+            cur = None
+
     # ------------------------------------------------------------------ step execution
-    def execute(self, step: Step, anchor: Anchor | None = None, *, prefetch_next: bool = True) -> StepResult:
+    def execute(self, step: Step, anchor: Anchor | None = None, *,
+                prefetch_next: bool = True, prefetch_ocr: bool = False,
+                ocr_accurate: bool | None = None) -> StepResult:
         t_all = time.monotonic()
         tm: dict[str, float] = {}
         pre_app, pre_bundle = _frontmost()
@@ -107,8 +165,9 @@ class Agent:
                 res = StepResult(False, step, f"focus changed ({pre_app} -> {cur_app}) during user pause")
                 self._report(res)
                 return res
+        else:
+            cur_app, cur_bundle = pre_app, pre_bundle
         if step.app and step.action != "open_app":
-            cur_app, cur_bundle = _frontmost()
             q = step.app.lower()
             if q not in cur_app.lower() and q not in cur_bundle.lower():
                 res = StepResult(False, step, f"expected app {step.app!r}, got {cur_app!r}")
@@ -118,14 +177,24 @@ class Agent:
         if not self.safety.approve(step.describe(), flagged):
             return StepResult(False, step, "rejected by user")
 
-        attempts = 1 + self.cfg.max_step_retries
+        exp_type = (step.expect or {}).get("type", "changes")
+        attempts = 1 if step.action == "wait_for" else (1 + self.cfg.max_step_retries)
         force_mouse = False
         last = StepResult(False, step, "not executed")
+        need_before = (
+            step.needs_target
+            or step.action == "scroll"
+            or (step.action not in ("open_app", "wait", "wait_for") and exp_type != "none")
+        )
         for attempt in range(attempts):
-            if step.action == "open_app":
-                p = Perception(self.cfg) if self.perc is None else self.perc
+            if step.action in ("open_app", "wait_for"):
+                p = self.perc
                 baseline = None
                 region = virtual_screen()
+            elif not need_before:
+                p = self.perc
+                baseline = None
+                region = None
             else:
                 p = self.observe(fresh=attempt > 0, ax_on=step.needs_target)
                 region = p.frame.screen_rect
@@ -160,32 +229,76 @@ class Agent:
                 continue
             tm["act_ms"] = (time.monotonic() - t0) * 1000
 
-            # ---- wait: frame diff instead of sleep ----
-            exp_type = (step.expect or {}).get("type", "changes")
+            t_wait = time.monotonic()
+            # ---- conditional wait ----
+            if step.action == "wait_for":
+                val = str((step.expect or {}).get("value") or step.label or "")
+                appear = exp_type != "text_disappears"
+                try:
+                    timeout_s = float((step.expect or {}).get("timeout_s") or step.text or 5.0)
+                except ValueError:
+                    timeout_s = 5.0
+                if val:
+                    ok, after = self._poll_for_text(val, appear, timeout_s, ax_on=(prefetch_next or True))
+                    why = "verified" if ok else f"timeout waiting for {val!r}"
+                else:
+                    after = self.observe(fresh=True, ax_on=prefetch_next, ocr_on=prefetch_ocr, ocr_accurate=ocr_accurate)
+                    ok, why = True, "ok"
+                if ok and prefetch_ocr:
+                    after.ocr_future(accurate=ocr_accurate)
+                self.perc = after
+                tm["settle_ms"] = (time.monotonic() - t_wait) * 1000
+                tm["verify_ms"] = 0.0
+                tm["total_ms"] = (time.monotonic() - t_all) * 1000
+                last = StepResult(ok, step, why, hit, method, tm, p)
+                break
+
+            # ---- fast path when expect is "none" ----
             if step.action == "open_app":
-                region = _monitor_for(self._wait_app(step.text or "").expand(0))
+                win_rect = self._wait_app(step.text or "")
+                if exp_type == "none":
+                    time.sleep(0.06)
+                    if prefetch_next or prefetch_ocr:
+                        self.observe(fresh=True, ax_on=prefetch_next, ocr_on=prefetch_ocr, ocr_accurate=ocr_accurate)
+                    else:
+                        self.perc = None
+                    tm["settle_ms"] = (time.monotonic() - t_wait) * 1000
+                    tm["verify_ms"] = 0.0
+                    tm["total_ms"] = (time.monotonic() - t_all) * 1000
+                    last = StepResult(True, step, "ok", hit, method, tm, p)
+                    break
+                region = win_rect.intersect(virtual_screen()) or win_rect
+            elif exp_type == "none":
+                if step.action != "wait":
+                    time.sleep(0.04 if (prefetch_next or prefetch_ocr) else 0.025)
+                if prefetch_next or prefetch_ocr:
+                    self.observe(fresh=True, ax_on=prefetch_next, ocr_on=prefetch_ocr, ocr_accurate=ocr_accurate)
+                else:
+                    self.perc = None
+                tm["settle_ms"] = (time.monotonic() - t_wait) * 1000
+                tm["verify_ms"] = 0.0
+                tm["total_ms"] = (time.monotonic() - t_all) * 1000
+                last = StepResult(True, step, "ok", hit, method, tm, p)
+                break
+
+            # ---- wait: frame diff instead of sleep ----
             wr = wait_change_and_settle(
                 lambda: capture(region), baseline,
-                change_timeout_s=0.15 if exp_type == "none" else self.cfg.change_timeout_s,
+                change_timeout_s=self.cfg.change_timeout_s,
                 settle_ms=self.cfg.settle_ms, poll_ms=self.cfg.poll_ms, threshold=self.cfg.diff_threshold,
-                max_total_s=8.0 if step.action == "open_app" else 4.0,
+                max_total_s=self.cfg.open_app_max_settle_s if step.action == "open_app" else self.cfg.max_settle_s,
             )
-            tm["settle_ms"] = wr.elapsed_ms
+            tm["settle_ms"] = (time.monotonic() - t_wait) * 1000
 
             # ---- verify postcondition (reuse settled frame when window unchanged!) ----
             t0 = time.monotonic()
             need_text = exp_type in ("text_appears", "text_disappears")
-            if step.action != "open_app" and wr.frame is not None:
-                cur_rect, cur_info = frontmost_window()
-                if cur_rect is not None and abs(cur_rect.x - region.x) < 1 and abs(cur_rect.y - region.y) < 1 and abs(cur_rect.w - region.w) < 1 and abs(cur_rect.h - region.h) < 1:
-                    cur_info["window_rect"] = cur_rect
-                    after = Perception(self.cfg, frame=wr.frame, info=cur_info).prefetch(
-                        ax_on=(prefetch_next or need_text), ocr_on=False)
-                    self.perc = after
-                else:
-                    after = self.observe(fresh=True, ax_on=(prefetch_next or need_text))
-            else:
-                after = self.observe(fresh=True, ax_on=(prefetch_next or need_text))
+            after = self._reuse_or_observe(
+                wr.frame, region,
+                ax_on=(prefetch_next or need_text),
+                ocr_on=prefetch_ocr,
+                ocr_accurate=ocr_accurate,
+            )
             ok, why = self._verify(step, wr.changed, after)
             tm["verify_ms"] = (time.monotonic() - t0) * 1000
             tm["total_ms"] = (time.monotonic() - t_all) * 1000
@@ -199,9 +312,9 @@ class Agent:
         self._report(last)
         return last
 
-    def _act(self, step: Step, hit: Hit | None, p: Perception, force_mouse: bool) -> str:
+    def _act(self, step: Step, hit: Hit | None, p: Perception | None, force_mouse: bool) -> str:
         a = step.action
-        bundle = p.info.get("bundle", "")
+        bundle = p.info.get("bundle", "") if p else ""
         if a in ("click", "double_click", "right_click"):
             n = hit.node if hit else None
             if (a == "click" and not force_mouse and self.cfg.prefer_ax_actions and n is not None
@@ -248,6 +361,8 @@ class Agent:
             except ValueError:
                 time.sleep(1)
             return "wait"
+        if a == "wait_for":
+            return "wait-for"
         raise ValueError(f"unsupported action {a}")
 
     def _wait_app(self, name: str, timeout: float = 6.0) -> Rect:
@@ -270,11 +385,18 @@ class Agent:
         if typ == "text_appears" and val:
             if after.has_text(val):
                 return True, "verified"
-            time.sleep(0.3)  # slow app: one late re-check
-            after2 = self.observe(fresh=True)
-            return (True, "verified (late)") if after2.has_text(val) else (False, f"expected text {val!r} not found")
+            timeout_s = float(e.get("timeout_s") or 0.3)
+            ok, after2 = self._poll_for_text(val, True, timeout_s, initial=after, ax_on=True, skip_initial=True)
+            self.perc = after2
+            return (True, "verified (late)") if ok else (False, f"expected text {val!r} not found")
         if typ == "text_disappears" and val:
-            return (True, "verified") if not after.has_text(val) else (False, f"text {val!r} still present")
+            if not after.has_text(val):
+                return True, "verified"
+            if e.get("timeout_s"):
+                ok, after2 = self._poll_for_text(val, False, float(e["timeout_s"]), initial=after, ax_on=True, skip_initial=True)
+                self.perc = after2
+                return (True, "verified (late)") if ok else (False, f"text {val!r} still present")
+            return False, f"text {val!r} still present"
         if typ == "changes":
             if step.action == "open_app" and step.text:
                 app, bundle = _frontmost()
@@ -353,23 +475,27 @@ class Agent:
         return success
 
     def _replay(self, sk: Skill, params: dict, history: list[str], traj: list) -> tuple[bool, int]:
-        for i, ss in enumerate(sk.steps):
+        steps = []
+        for ss in sk.steps:
             d = dict(ss.step)
             for k in ("label", "target", "text"):
                 d[k] = fill(d.get(k), params)
             if isinstance(d.get("expect"), dict) and d["expect"].get("value"):
                 d["expect"] = {**d["expect"], "value": fill(d["expect"]["value"], params)}
-            step = Step.from_dict(d)
-            r = self.execute(step, ss.anchor)
+            steps.append((Step.from_dict(d), ss.anchor))
+        for i, (step, anchor) in enumerate(steps):
+            has_next_target = i + 1 < len(steps) and steps[i + 1][0].needs_target
+            r = self.execute(step, anchor, prefetch_next=has_next_target)
             history.append(f"[L0] {step.describe()} -> {'OK' if r.ok else 'FAILED: ' + r.msg}")
             if not r.ok:
                 return False, i
-            traj.append((step, ss.anchor, r.hit, r.before))
+            traj.append((step, anchor, r.hit, r.before))
         return True, len(sk.steps)
 
     def _run_steps(self, steps: list[Step], history: list[str], traj: list) -> bool:
-        for st in steps:
-            r = self.execute(st)
+        for i, st in enumerate(steps):
+            has_next_target = i + 1 < len(steps) and steps[i + 1].needs_target
+            r = self.execute(st, prefetch_next=has_next_target)
             history.append(f"{st.describe()} -> {'OK' if r.ok else 'FAILED: ' + r.msg}")
             if not r.ok:
                 return False
@@ -395,8 +521,10 @@ class Agent:
                 history.append("(planner returned no steps)")
                 continue
             all_ok = True
-            for st in plan.steps:
-                r = self.execute(st)
+            for i, st in enumerate(plan.steps):
+                has_next_target = i + 1 < len(plan.steps) and plan.steps[i + 1].needs_target
+                need_next_round = i == len(plan.steps) - 1 and plan.status != "done"
+                r = self.execute(st, prefetch_next=(has_next_target or need_next_round))
                 history.append(f"{st.describe()} -> {'OK' if r.ok else 'FAILED: ' + r.msg}")
                 if not r.ok:
                     all_ok = False

@@ -100,13 +100,18 @@ def _load_steps(spec: str):
 
 def _print_observation(cfg, *, p=None, full: bool = False, ocr_mode: str = "auto",
                        out_path: Path | None = None) -> None:
-    from . import ax, ocr
+    from . import ax
     from .capture import capture
     from .grounding import Perception
 
     if p is None:
         frame = capture() if full else None
-        p = Perception(cfg, frame=frame, info={} if full else None).prefetch(ax_on=True, ocr_on=False)
+        p = Perception(cfg, frame=frame, info={} if full else None).prefetch(
+            ax_on=True, ocr_on=(ocr_mode == "always"))
+        if ocr_mode == "fast":
+            p.ocr_future(accurate=False)
+    elif ocr_mode in ("always", "fast"):
+        p.ocr_future(accurate=(ocr_mode != "fast"))
     shot_path = out_path or (cfg.home / "tmp" / "observe.jpg")
     shot_path.parent.mkdir(parents=True, exist_ok=True)
     shot_path.write_bytes(p.frame.resized(cfg.planner_max_side).encode_jpeg(80))
@@ -121,9 +126,9 @@ def _print_observation(cfg, *, p=None, full: bool = False, ocr_mode: str = "auto
     print(f"ax ({len(ax_lines)} shown / {len(nodes)} total):")
     print(ax_txt or "  (none)")
 
-    run_ocr = ocr_mode == "always" or (ocr_mode == "auto" and len(ax_lines) < 6)
+    run_ocr = ocr_mode in ("always", "fast") or (ocr_mode == "auto" and len(ax_lines) < 6)
     if run_ocr:
-        lines = ocr.recognize(p.frame, cfg.ocr_languages, True)
+        lines = p.ocr_lines(accurate=(ocr_mode != "fast"))
         print(f"ocr ({len(lines)} lines):")
         for ln in lines[:80]:
             print(f"  ({ln.rect.cx:.0f},{ln.rect.cy:.0f}) {ln.text}")
@@ -181,11 +186,21 @@ def cmd_doctor(args, cfg, agent=None) -> int:
     return 0
 
 
+def _ocr_mode(args) -> str:
+    if getattr(args, "ocr", False):
+        return "always"
+    if getattr(args, "ocr_fast", False):
+        return "fast"
+    if getattr(args, "no_ocr", False):
+        return "never"
+    return "auto"
+
+
 def cmd_observe(args, cfg, agent=None) -> int:
     if args.delay:
         time.sleep(args.delay)
-    ocr_mode = "always" if args.ocr else ("never" if args.no_ocr else "auto")
-    _print_observation(cfg, full=args.full, ocr_mode=ocr_mode, out_path=Path(args.out) if args.out else None)
+    _print_observation(cfg, full=args.full, ocr_mode=_ocr_mode(args),
+                       out_path=Path(args.out) if args.out else None)
     return 0
 
 
@@ -204,13 +219,20 @@ def cmd_act(args, cfg, agent=None) -> int:
     a = agent or Agent(cfg)
     a.configure(cfg)
     start_bundle = frontmost_window()[1].get("bundle", "") if args.skill else ""
+    ocr_mode = _ocr_mode(args)
     traj = []
     ok = True
     try:
         for i, st in enumerate(steps):
             has_next_target = i + 1 < len(steps) and steps[i + 1].needs_target
             is_last_observe = i == len(steps) - 1 and not args.no_observe
-            r = a.execute(st, prefetch_next=(has_next_target or is_last_observe))
+            want_ocr_last = is_last_observe and ocr_mode in ("always", "fast")
+            r = a.execute(
+                st,
+                prefetch_next=(has_next_target or is_last_observe),
+                prefetch_ocr=want_ocr_last,
+                ocr_accurate=(ocr_mode != "fast"),
+            )
             if not r.ok:
                 ok = False
                 break
@@ -224,8 +246,8 @@ def cmd_act(args, cfg, agent=None) -> int:
     finally:
         a.safety.stop()
     if not args.no_observe:
-        ocr_mode = "always" if args.ocr else ("never" if args.no_ocr else "auto")
-        _print_observation(cfg, p=a.perc if ok else None, ocr_mode=ocr_mode, out_path=Path(args.out) if args.out else None)
+        _print_observation(cfg, p=a.perc if ok else None, ocr_mode=ocr_mode,
+                           out_path=Path(args.out) if args.out else None)
     return 0 if ok else 1
 
 
@@ -343,7 +365,8 @@ def _build_parser() -> argparse.ArgumentParser:
     d.add_argument("--models", action="store_true", help="also benchmark the grounder endpoint")
 
     o = sub.add_parser("observe", help="capture active window + AX tree + optional OCR + screenshot")
-    o.add_argument("--ocr", action="store_true", help="always run Vision OCR")
+    o.add_argument("--ocr", action="store_true", help="always run accurate Vision OCR")
+    o.add_argument("--ocr-fast", action="store_true", help="run fast ASCII/EN Vision OCR (~30ms)")
     o.add_argument("--no-ocr", action="store_true", help="skip OCR even if AX tree is sparse")
     o.add_argument("--full", action="store_true", help="capture whole virtual screen")
     o.add_argument("--out", help="screenshot output path (default ~/.fastcua/tmp/observe.jpg)")
@@ -354,6 +377,7 @@ def _build_parser() -> argparse.ArgumentParser:
     a.add_argument("--skill", help="save successful sequence as an L0 skill under this task name")
     a.add_argument("--param", "-p", action="append", help="name=value for --skill parameterization")
     a.add_argument("--ocr", action="store_true")
+    a.add_argument("--ocr-fast", action="store_true")
     a.add_argument("--no-ocr", action="store_true")
     a.add_argument("--no-observe", action="store_true")
     a.add_argument("--out")

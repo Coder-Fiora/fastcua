@@ -92,14 +92,19 @@ class Perception:
         except Exception:
             return []
 
-    def has_text(self, text: str) -> bool:
+    def has_text(self, text: str, *, allow_ocr: bool = True) -> bool:
         q = "".join(text.lower().split())
         if not q:
             return False
+        title = self.info.get("window_title", "")
+        if title and q in "".join(title.lower().split()):
+            return True
         for n in self.ax_nodes():
             for s in (n.title, n.desc, n.placeholder, n.value):
                 if s and q in "".join(s.lower().split()):
                     return True
+        if not allow_ocr:
+            return False
         need_acc = self.cfg.ocr_accurate or not text.isascii()
         return ocr.contains_text(self.ocr_lines(accurate=need_acc), text)
 
