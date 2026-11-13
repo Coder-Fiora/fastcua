@@ -150,6 +150,12 @@ class Grounder:
         - Hedge local VLM if neither returns >= 0.85 within vlm_hedge_ms.
         """
         t0 = time.monotonic()
+        if step.xy and len(step.xy) >= 2:
+            return Hit(float(step.xy[0]), float(step.xy[1]), "xy", 1.0, detail="explicit-xy")
+        if step.rel and len(step.rel) >= 2:
+            sr = p.frame.screen_rect
+            return Hit(sr.x + float(step.rel[0]) * sr.w, sr.y + float(step.rel[1]) * sr.h,
+                       "rel", 1.0, detail=f"rel({step.rel[0]:.3f},{step.rel[1]:.3f})")
         futs: dict[Future, str] = {}
         if step.label:
             if ax.is_trusted():

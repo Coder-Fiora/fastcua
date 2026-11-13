@@ -130,3 +130,25 @@ def test_cli_client_imports_remain_stdlib_only():
         text=True,
     ).strip()
     assert out == "False False False"
+
+
+def test_step_xy_and_rel_grounding():
+    from fastcua.config import Config
+    from fastcua.grounding import Grounder, Perception
+
+    # mkframe(w=800, h=600, ox=100, oy=50, s=2.0) -> screen_rect (100, 50, 400, 300)
+    p = Perception(Config(), frame=mkframe(800, 600, ox=100, oy=50, s=2.0), info={})
+    g = Grounder(Config())
+
+    s_xy = Step.from_dict({"action": "click", "xy": [320, 210], "app": "WeChat"})
+    assert s_xy.needs_target and s_xy.app == "WeChat"
+    h_xy = g.locate(s_xy, p)
+    assert h_xy is not None and (h_xy.x, h_xy.y, h_xy.source) == (320.0, 210.0, "xy")
+
+    s_rel = Step.from_dict({"action": "type", "rel": [0.5, 0.2], "text": "你好"})
+    assert s_rel.needs_target
+    h_rel = g.locate(s_rel, p)
+    assert h_rel is not None and (h_rel.x, h_rel.y, h_rel.source) == (300.0, 110.0, "rel")
+
+    s_scroll = Step.from_dict({"action": "scroll", "xy": [200, 200], "scroll": -3})
+    assert s_scroll.needs_target

@@ -21,6 +21,8 @@ class Step:
     label: str | None = None     # exact visible text / accessible name of the target (for AX + OCR)
     target: str | None = None    # visual description of the target (for VLM grounding)
     role: str | None = None      # optional AX role hint: button, textfield, menuitem...
+    rel: list[float] | None = None   # optional [rx, ry] (0..1) relative to active window for icon-only targets
+    xy: list[float] | None = None    # optional [x, y] screen points
     text: str | None = None      # for type; app name for open_app
     url: str | None = None       # optional URL for open_app
     app: str | None = None       # optional expected frontmost app/bundle guard
@@ -34,7 +36,7 @@ class Step:
     @property
     def needs_target(self) -> bool:
         return self.action in ("click", "double_click", "right_click") or (
-            self.action in ("type", "scroll") and bool(self.label or self.target))
+            self.action in ("type", "scroll") and bool(self.label or self.target or self.rel or self.xy))
 
     def describe(self) -> str:
         parts = [self.action]
