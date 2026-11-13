@@ -129,6 +129,7 @@ def serve(home: Path | None = None) -> int:
                             cfg = Config()
                             agent.configure(cfg)
                             agent.perc = None  # fresh window perception at start of each RPC call
+                            agent.log = None   # never leak a closed RunLog across RPC calls
                             with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
                                 rc = cli.dispatch(argv, cfg, agent=agent)
                     except SystemExit as e:

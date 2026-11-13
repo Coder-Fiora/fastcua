@@ -116,14 +116,19 @@ class Grounder:
     def _ax_locate(self, step: Step, p: Perception) -> Hit | None:
         if not step.label or not ax.is_trusted():
             return None
-        res = ax.find(step.label, p.ax_nodes(), step.role)
+        vis = p.frame.screen_rect
+        res = ax.find(step.label, p.ax_nodes(), step.role, visible=vis)
         if not res and step.role == "menuitem":
             pid = p.info.get("pid") or ax.frontmost_pid()
             res = ax.find(step.label, ax.snapshot(pid, menubar_only=True, time_budget_s=0.15), step.role)
         if not res:
             return None
         sc, n = res[0]
-        x, y = n.rect.center
+        if vis.contains(n.rect.cx, n.rect.cy):
+            x, y = n.rect.center
+        else:
+            inter = n.rect.intersect(vis)
+            x, y = inter.center if inter is not None else n.rect.center
         return Hit(x, y, "ax", sc, n.rect, n, detail=f"{n.role}:{n.label}")
 
     def _ocr_locate(self, step: Step, p: Perception, accurate: bool) -> Hit | None:

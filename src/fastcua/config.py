@@ -58,7 +58,7 @@ class Config:
     ocr_languages: tuple[str, ...] = ("zh-Hans", "en-US")
     ocr_accurate: bool = field(default_factory=lambda: _envb("OCR_ACCURATE", False))
     ax_max_nodes: int = 4000
-    ax_time_budget_s: float = 0.25
+    ax_time_budget_s: float = 0.45
 
     # --- stability / waiting ---
     change_timeout_s: float = field(default_factory=lambda: _envf("CHANGE_TIMEOUT", 1.0))

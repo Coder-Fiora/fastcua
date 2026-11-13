@@ -101,12 +101,16 @@ def _load_steps(spec: str):
 def _print_observation(cfg, *, p=None, full: bool = False, ocr_mode: str = "auto",
                        out_path: Path | None = None) -> None:
     from . import ax
-    from .capture import capture
+    from .capture import capture, frontmost_window
     from .grounding import Perception
 
     if p is None:
-        frame = capture() if full else None
-        p = Perception(cfg, frame=frame, info={} if full else None).prefetch(
+        if full:
+            _, info = frontmost_window()
+            frame = capture()
+        else:
+            frame, info = None, None
+        p = Perception(cfg, frame=frame, info=info).prefetch(
             ax_on=True, ocr_on=(ocr_mode == "always"))
         if ocr_mode == "fast":
             p.ocr_future(accurate=False)
@@ -117,10 +121,10 @@ def _print_observation(cfg, *, p=None, full: bool = False, ocr_mode: str = "auto
     shot_path.write_bytes(p.frame.resized(cfg.planner_max_side).encode_jpeg(80))
 
     nodes = p.ax_nodes() if ax.is_trusted() else []
-    ax_txt = ax.summarize(nodes, limit=80)
+    sr = p.frame.screen_rect
+    ax_txt = ax.summarize(nodes, limit=80, clip=sr)
     ax_lines = ax_txt.splitlines() if ax_txt else []
 
-    sr = p.frame.screen_rect
     print(f"app: {p.info.get('app', '?')} ({p.info.get('bundle', '')}) | title: {p.info.get('window_title', '')!r}")
     print(f"rect: ({sr.x:.0f},{sr.y:.0f}) {sr.w:.0f}x{sr.h:.0f}pt | screenshot: {shot_path}")
     print(f"ax ({len(ax_lines)} shown / {len(nodes)} total):")

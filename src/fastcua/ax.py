@@ -213,10 +213,20 @@ def match_score(node: AXNode, label: str, role_hint: str | None = None) -> float
     return best
 
 
-def find(label: str, nodes: list[AXNode], role_hint: str | None = None) -> list[tuple[float, AXNode]]:
-    scored = [(match_score(n, label, role_hint), n) for n in nodes]
-    scored = [x for x in scored if x[0] > 0]
-    scored.sort(key=lambda x: (-x[0], (x[1].rect.w * x[1].rect.h) if x[1].rect else 1e12))
+def find(label: str, nodes: list[AXNode], role_hint: str | None = None,
+         visible: Rect | None = None) -> list[tuple[float, AXNode]]:
+    scored = []
+    for n in nodes:
+        if visible is not None and (n.rect is None or n.rect.intersect(visible) is None):
+            continue
+        sc = match_score(n, label, role_hint)
+        if sc > 0:
+            scored.append((sc, n))
+    scored.sort(key=lambda x: (
+        -x[0],
+        False if (visible is None or (x[1].rect and visible.contains(x[1].rect.cx, x[1].rect.cy))) else True,
+        (x[1].rect.w * x[1].rect.h) if x[1].rect else 1e12,
+    ))
     return scored
 
 
@@ -248,11 +258,13 @@ def focus(node_or_el) -> bool:
     return AS.AXUIElementSetAttributeValue(el, "AXFocused", True) == 0
 
 
-def summarize(nodes: list[AXNode], limit: int = 120) -> str:
+def summarize(nodes: list[AXNode], limit: int = 120, clip: Rect | None = None) -> str:
     """Compact text view of interactive elements for the planner prompt."""
     lines = []
     for n in nodes:
         if n.role not in ACTION_ROLES or not n.label or n.rect is None or n.rect.w < 2:
+            continue
+        if clip is not None and n.rect.intersect(clip) is None:
             continue
         lines.append(f"{n.role[2:]}:{n.label[:40]!r}")
         if len(lines) >= limit:

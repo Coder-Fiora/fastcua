@@ -81,6 +81,10 @@ def wait_change_and_settle(
             last = grab()
             last_t = thumb(last, masks)
     stable_since = time.monotonic()
+    first_change = stable_since
+    ref_t = None
+    small_streak = 0
+    small_limit = max(threshold + 1.0, 0.04 * last_t.size)
     while True:
         now = time.monotonic()
         if (now - stable_since) * 1000 >= settle_ms:
@@ -90,6 +94,17 @@ def wait_change_and_settle(
         time.sleep(poll)
         cur = grab()
         cur_t = thumb(cur, masks)
-        if diff(last_t, cur_t) > threshold:
+        d = diff(last_t, cur_t)
+        if d > threshold:
             stable_since = time.monotonic()
+            if d <= small_limit:
+                small_streak += 1
+            else:
+                small_streak = 0
+                ref_t = cur_t
+            if (now - first_change) >= 0.45 and small_streak >= 8:
+                if ref_t is None or diff(ref_t, cur_t) <= small_limit * 1.5:
+                    return WaitResult(changed, True, (now - t0) * 1000, cur)
+            if ref_t is None and (now - first_change) >= 0.25:
+                ref_t = cur_t
         last, last_t = cur, cur_t

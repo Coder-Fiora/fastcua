@@ -48,6 +48,11 @@ def _frontmost() -> tuple[str, str]:
     return info.get("app", ""), info.get("bundle", "")
 
 
+def _matches_app(name: str, app: str, bundle: str) -> bool:
+    q = name.lower().replace(".app", "").strip()
+    return bool(q and (q in app.lower() or q in bundle.lower()))
+
+
 class Agent:
     def __init__(self, cfg: Config | None = None, verbose: bool = True, warmup: bool = False):
         self.cfg = cfg or Config()
@@ -157,7 +162,8 @@ class Agent:
                 ocr_accurate: bool | None = None) -> StepResult:
         t_all = time.monotonic()
         tm: dict[str, float] = {}
-        pre_app, pre_bundle = _frontmost()
+        pre_rect, pre_info = frontmost_window()
+        pre_app, pre_bundle = pre_info.get("app", ""), pre_info.get("bundle", "")
         paused = self.safety.check()
         if paused and step.action != "open_app":
             cur_app, cur_bundle = _frontmost()
@@ -168,8 +174,7 @@ class Agent:
         else:
             cur_app, cur_bundle = pre_app, pre_bundle
         if step.app and step.action != "open_app":
-            q = step.app.lower()
-            if q not in cur_app.lower() and q not in cur_bundle.lower():
+            if not _matches_app(step.app, cur_app, cur_bundle):
                 res = StepResult(False, step, f"expected app {step.app!r}, got {cur_app!r}")
                 self._report(res)
                 return res
@@ -178,6 +183,19 @@ class Agent:
             return StepResult(False, step, "rejected by user")
 
         exp_type = (step.expect or {}).get("type", "changes")
+        # Already frontmost with a visible window and no URL to open -> fast no-op
+        if (step.action == "open_app" and not step.url and not paused and pre_rect is not None
+                and _matches_app(step.text or "", cur_app, cur_bundle)):
+            if prefetch_next or prefetch_ocr:
+                self.observe(fresh=(self.perc is None), ax_on=prefetch_next, ocr_on=prefetch_ocr, ocr_accurate=ocr_accurate)
+            tm["act_ms"] = 0.0
+            tm["settle_ms"] = 0.0
+            tm["verify_ms"] = 0.0
+            tm["total_ms"] = (time.monotonic() - t_all) * 1000
+            last = StepResult(True, step, "already frontmost", None, "open-app-noop", tm, self.perc)
+            self._report(last)
+            return last
+
         attempts = 1 if step.action == "wait_for" else (1 + self.cfg.max_step_retries)
         force_mouse = False
         last = StepResult(False, step, "not executed")
@@ -338,6 +356,7 @@ class Agent:
                 time.sleep(0.03)  # let focus land
             if step.replace:
                 self.input.hotkey("cmd", "a")
+                time.sleep(0.025)  # let Cmd+A settle before first typed/pasted char
             return "type-" + self.input.type_text(text, self.cfg.paste_threshold_chars)
         if a == "hotkey":
             self.input.hotkey(*step.keys)
@@ -366,15 +385,19 @@ class Agent:
         raise ValueError(f"unsupported action {a}")
 
     def _wait_app(self, name: str, timeout: float = 6.0) -> Rect:
-        from .capture import frontmost_window
         t0 = time.monotonic()
-        q = name.lower().replace(".app", "")
+        matched_since: float | None = None
         while time.monotonic() - t0 < timeout:
-            app, bundle = _frontmost()
-            if q and (q in app.lower() or q in bundle.lower()):
-                r, _ = frontmost_window()
+            r, info = frontmost_window()
+            if _matches_app(name, info.get("app", ""), info.get("bundle", "")):
                 if r is not None:
                     return r
+                if matched_since is None:
+                    matched_since = time.monotonic()
+                elif time.monotonic() - matched_since >= 0.6:
+                    return virtual_screen()
+            else:
+                matched_since = None
             time.sleep(0.05)
         r, _ = frontmost_window()
         return r or virtual_screen()
@@ -471,6 +494,7 @@ class Agent:
             self.say(f"{'✔ done' if success else '✘ failed'} in {dt:.2f}s — log: {self.log.dir}")
             self.log.log({"event": "result", "success": success, "seconds": dt})
             self.log.close()
+            self.log = None
             self.safety.stop()
         return success
 
@@ -506,7 +530,7 @@ class Agent:
         for rnd in range(self.cfg.max_rounds):
             p = self.observe()
             t0 = time.monotonic()
-            summary = ax.summarize(p.ax_nodes()) if ax.is_trusted() else ""
+            summary = ax.summarize(p.ax_nodes(), clip=p.frame.screen_rect) if ax.is_trusted() else ""
             plan = self.planner.plan(task, p.frame, p.info, summary, history)
             dt = (time.monotonic() - t0) * 1000
             self.say(f"🧠 L2 round {rnd + 1} ({dt:.0f} ms) [{plan.status}] {plan.thought}")
