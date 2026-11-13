@@ -1,0 +1,356 @@
+"""Main control loop: L0 skill replay → L1 grounding → L2 planning, with verification at every step."""
+from __future__ import annotations
+
+import subprocess
+import time
+from dataclasses import dataclass, field
+
+from AppKit import NSWorkspace
+
+from . import ax
+from .actions import Input
+from .capture import capture, monitors, virtual_screen
+from .config import Config
+from .geometry import Rect
+from .grounding import Grounder, Hit, Perception
+from .plan import Planner, Step
+from .safety import Aborted, Safety, looks_dangerous
+from .skills import Anchor, Skill, SkillStep, SkillStore, fill, normalize_task, templatize
+from .stability import thumb, wait_change_and_settle
+from .telemetry import RunLog
+
+PRESSABLE = {"AXButton", "AXMenuItem", "AXMenuBarItem", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
+             "AXLink", "AXTab", "AXTabButton", "AXDisclosureTriangle", "AXMenuButton", "AXSegment"}
+# AXValue writes may not fire JS input events in web/electron fields -> use real typing there
+NO_AX_VALUE_BUNDLES = ("com.google.Chrome", "com.apple.Safari", "org.mozilla.firefox", "com.microsoft.edgemac",
+                       "com.tinyspeck.slackmacgap", "com.microsoft.VSCode", "com.electron")
+
+
+@dataclass
+class StepResult:
+    ok: bool
+    step: Step
+    msg: str = ""
+    hit: Hit | None = None
+    method: str = ""
+    timings: dict = field(default_factory=dict)
+    before: Perception | None = None
+    anchor: Anchor | None = None
+
+
+def _monitor_for(r: Rect) -> Rect:
+    for m in monitors():
+        if m.contains(r.cx, r.cy):
+            return m
+    return virtual_screen()
+
+
+def _frontmost() -> tuple[str, str]:
+    app = NSWorkspace.sharedWorkspace().frontmostApplication()
+    if not app:
+        return "", ""
+    return str(app.localizedName() or ""), str(app.bundleIdentifier() or "")
+
+
+class Agent:
+    def __init__(self, cfg: Config | None = None, verbose: bool = True):
+        self.cfg = cfg or Config()
+        c = self.cfg
+        self.safety = Safety(c.failsafe_corner, c.pause_on_user_input, c.confirm_dangerous)
+        self.input = Input(c.click_hold_ms, on_inject=self.safety.note_inject)
+        self.grounder = Grounder(c)
+        self.planner = Planner(c.planner, c.planner_max_side)
+        self.skills = SkillStore(c.skills_dir)
+        self.perc: Perception | None = None
+        self.verbose = verbose
+        self.log: RunLog | None = None
+        self._warmup()
+
+    def _warmup(self) -> None:
+        """Vision OCR's first call pays ~200ms model load; do it in the background at startup."""
+        import numpy as np
+        from . import ocr
+        from .geometry import Frame
+        from .grounding import _pool
+        _pool.submit(lambda: ocr.recognize(Frame(np.full((64, 256, 3), 255, np.uint8), 0, 0, 1.0),
+                                           self.cfg.ocr_languages, self.cfg.ocr_accurate))
+
+    def say(self, *a):
+        if self.verbose:
+            print(*a, flush=True)
+
+    def observe(self, fresh: bool = False) -> Perception:
+        if fresh or self.perc is None:
+            self.perc = Perception(self.cfg).prefetch()
+        return self.perc
+
+    # ------------------------------------------------------------------ step execution
+    def execute(self, step: Step, anchor: Anchor | None = None) -> StepResult:
+        t_all = time.monotonic()
+        tm: dict[str, float] = {}
+        self.safety.check()
+        flagged = step.dangerous or (step.action in ("click", "double_click") and looks_dangerous(step.label, step.target))
+        if not self.safety.approve(step.describe(), flagged):
+            return StepResult(False, step, "rejected by user")
+
+        attempts = 1 + self.cfg.max_step_retries
+        force_mouse = False
+        last = StepResult(False, step, "not executed")
+        for attempt in range(attempts):
+            p = self.observe(fresh=attempt > 0)
+            hit = None
+            if step.needs_target:
+                t0 = time.monotonic()
+                if anchor is not None and attempt == 0:
+                    hit = self.skills.locate(anchor, step, p)
+                if hit is None:
+                    hit = self.grounder.locate(step, p)
+                if hit is None and attempt == 0:
+                    p = self.observe(fresh=True)  # screen may have been stale
+                    hit = self.grounder.locate(step, p)
+                tm["locate_ms"] = (time.monotonic() - t0) * 1000
+                if hit is None:
+                    last = StepResult(False, step, "target not found", timings=tm, before=p)
+                    continue
+                if not virtual_screen().contains(hit.x, hit.y):
+                    last = StepResult(False, step, f"target off-screen ({hit.x:.0f},{hit.y:.0f})", timings=tm, before=p)
+                    continue
+
+            region = _monitor_for(p.frame.screen_rect)
+            baseline = thumb(capture(region)) if step.action != "open_app" else None
+
+            t0 = time.monotonic()
+            try:
+                method = self._act(step, hit, p, force_mouse)
+            except Aborted:
+                raise
+            except Exception as e:
+                last = StepResult(False, step, f"action error: {e}", hit=hit, timings=tm, before=p)
+                continue
+            tm["act_ms"] = (time.monotonic() - t0) * 1000
+
+            # ---- wait: frame diff instead of sleep ----
+            exp_type = (step.expect or {}).get("type", "changes")
+            if step.action == "open_app":
+                region = _monitor_for(self._wait_app(step.text or "").expand(0))
+            wr = wait_change_and_settle(
+                lambda: capture(region), baseline,
+                change_timeout_s=0.2 if exp_type == "none" else self.cfg.change_timeout_s,
+                settle_ms=self.cfg.settle_ms, poll_ms=self.cfg.poll_ms, threshold=self.cfg.diff_threshold,
+                max_total_s=8.0 if step.action == "open_app" else 4.0,
+            )
+            tm["settle_ms"] = wr.elapsed_ms
+
+            # ---- verify postcondition ----
+            t0 = time.monotonic()
+            after = self.observe(fresh=True)  # also prefetches AX/OCR for the next step
+            ok, why = self._verify(step, wr.changed, after)
+            tm["verify_ms"] = (time.monotonic() - t0) * 1000
+            tm["total_ms"] = (time.monotonic() - t_all) * 1000
+            last = StepResult(ok, step, why, hit, method, tm, p)
+            if ok:
+                break
+            if wr.changed:
+                break  # something happened; blind retry could double-trigger -> let the planner decide
+            if method == "ax-press":
+                force_mouse = True  # AX action silently ignored -> fall back to a real click
+        self._report(last)
+        return last
+
+    def _act(self, step: Step, hit: Hit | None, p: Perception, force_mouse: bool) -> str:
+        a = step.action
+        bundle = p.info.get("bundle", "")
+        if a in ("click", "double_click", "right_click"):
+            n = hit.node if hit else None
+            if (a == "click" and not force_mouse and self.cfg.prefer_ax_actions and n is not None
+                    and n.role in PRESSABLE and "AXPress" in n.actions and ax.press(n)):
+                return "ax-press"
+            self.safety.check()
+            self.input.click(hit.x, hit.y, "right" if a == "right_click" else "left", 2 if a == "double_click" else 1)
+            return "mouse"
+        if a == "type":
+            text = step.text or ""
+            if hit is not None:
+                n = hit.node
+                if (step.replace and self.cfg.prefer_ax_actions and n is not None and n.is_text_input
+                        and not bundle.startswith(NO_AX_VALUE_BUNDLES)):
+                    if ax.set_value(n, text) and ax._attr(n.element, "AXValue") == text:
+                        ax.focus(n)
+                        return "ax-value"
+                self.safety.check()
+                self.input.click(hit.x, hit.y)
+                time.sleep(0.03)  # let focus land
+            if step.replace:
+                self.input.hotkey("cmd", "a")
+            return "type-" + self.input.type_text(text, self.cfg.paste_threshold_chars)
+        if a == "hotkey":
+            self.input.hotkey(*step.keys)
+            return "hotkey"
+        if a == "scroll":
+            if hit is not None:
+                x, y = hit.x, hit.y
+            else:
+                x, y = p.frame.screen_rect.center
+            self.input.scroll(x, y, step.scroll or -5)
+            return "scroll"
+        if a == "open_app":
+            subprocess.run(["open", "-a", step.text or ""], check=True, capture_output=True, timeout=10)
+            return "open-app"
+        if a == "wait":
+            try:
+                time.sleep(min(float(step.text or 1), 5))
+            except ValueError:
+                time.sleep(1)
+            return "wait"
+        raise ValueError(f"unsupported action {a}")
+
+    def _wait_app(self, name: str, timeout: float = 6.0) -> Rect:
+        from .capture import frontmost_window
+        t0 = time.monotonic()
+        q = name.lower().replace(".app", "")
+        while time.monotonic() - t0 < timeout:
+            app, bundle = _frontmost()
+            if q and (q in app.lower() or q in bundle.lower()):
+                r, _ = frontmost_window()
+                if r is not None:
+                    return r
+            time.sleep(0.05)
+        r, _ = frontmost_window()
+        return r or virtual_screen()
+
+    def _verify(self, step: Step, changed: bool, after: Perception) -> tuple[bool, str]:
+        e = step.expect or {}
+        typ, val = e.get("type", "changes"), str(e.get("value") or "")
+        if typ == "text_appears" and val:
+            if after.has_text(val):
+                return True, "verified"
+            time.sleep(0.3)  # slow app: one late re-check
+            after2 = self.observe(fresh=True)
+            return (True, "verified (late)") if after2.has_text(val) else (False, f"expected text {val!r} not found")
+        if typ == "text_disappears" and val:
+            return (True, "verified") if not after.has_text(val) else (False, f"text {val!r} still present")
+        if typ == "changes":
+            if changed:
+                return True, "changed"
+            if step.action in ("hotkey", "type", "scroll", "open_app"):
+                return True, "no visible change (accepted)"
+            return False, "screen did not change"
+        return True, "ok"
+
+    def _report(self, r: StepResult) -> None:
+        t = r.timings
+        src = f"{r.hit.source}:{r.hit.conf:.2f}" if r.hit else "-"
+        parts = [f"{k[:-3]} {v:.0f}" for k, v in t.items() if k.endswith("_ms")]
+        mark = "✓" if r.ok else "✗"
+        self.say(f"  {mark} {r.step.describe():<40} via {r.method or '-':<12} [{src}] {r.msg}  ({', '.join(parts)} ms)")
+        if self.log:
+            self.log.log({"event": "step", "ok": r.ok, "step": r.step.to_dict(), "method": r.method, "msg": r.msg,
+                          "hit": None if not r.hit else {"x": r.hit.x, "y": r.hit.y, "src": r.hit.source,
+                                                           "conf": r.hit.conf, "detail": r.hit.detail},
+                          "timings": t, "shot": self.log.shot(r.before.frame if r.before else None, r.step.action)})
+
+    # ------------------------------------------------------------------ task loop
+    def run(self, task: str, params: dict[str, str] | None = None, use_skills: bool = True) -> bool:
+        params = params or {}
+        self.log = RunLog(self.cfg.runs_dir, task, self.cfg.save_screenshots)
+        hk = self.safety.start_hotkey()
+        self.say(f"▶ {task}\n  safety: failsafe=top-left corner, kill hotkey={'ctrl+alt+cmd+k' if hk else 'n/a'}, Ctrl-C")
+        t_start = time.monotonic()
+        p = self.observe(fresh=True)
+        key = SkillStore.make_key(normalize_task(task, params), p.info.get("bundle", ""))
+        history: list[str] = []
+        traj: list[tuple[Step, Anchor | None, Hit | None, Perception | None]] = []
+        success = False
+        replay_stats = (0, 0)
+        try:
+            sk = self.skills.load(key) if use_skills else None
+            if sk:
+                self.say(f"⚡ L0 skill hit ({len(sk.steps)} steps, {sk.successes} past successes) — replaying")
+                ok, n = self._replay(sk, params, history, traj)
+                replay_stats = (n, len(sk.steps))
+                if ok:
+                    sk.successes += 1
+                    self.skills.save(sk)
+                    success = True
+                else:
+                    sk.failures += 1
+                    self.skills.save(sk)
+                    history.append(f"(cached replay stopped at step {n + 1}; continue from the current screen)")
+                    self.say(f"  L0 replay broke at step {n + 1} → falling back to L2 planner")
+            if not success:
+                success = self._plan_loop(task, history, traj)
+            fully_replayed = replay_stats[1] > 0 and replay_stats[0] == replay_stats[1]
+            if success and traj and use_skills and not fully_replayed:
+                self._save_skill(key, task, params, p.info.get("bundle", ""), traj)
+        except Aborted as e:
+            self.say(f"■ aborted: {e}")
+            success = False
+        except KeyboardInterrupt:
+            self.say("■ interrupted")
+            success = False
+        finally:
+            dt = time.monotonic() - t_start
+            self.say(f"{'✔ done' if success else '✘ failed'} in {dt:.2f}s — log: {self.log.dir}")
+            self.log.log({"event": "result", "success": success, "seconds": dt})
+            self.log.close()
+            self.safety.stop()
+        return success
+
+    def _replay(self, sk: Skill, params: dict, history: list[str], traj: list) -> tuple[bool, int]:
+        for i, ss in enumerate(sk.steps):
+            d = dict(ss.step)
+            for k in ("label", "target", "text"):
+                d[k] = fill(d.get(k), params)
+            if isinstance(d.get("expect"), dict) and d["expect"].get("value"):
+                d["expect"] = {**d["expect"], "value": fill(d["expect"]["value"], params)}
+            step = Step.from_dict(d)
+            r = self.execute(step, ss.anchor)
+            history.append(f"[L0] {step.describe()} -> {'OK' if r.ok else 'FAILED: ' + r.msg}")
+            if not r.ok:
+                return False, i
+            traj.append((step, ss.anchor, r.hit, r.before))
+        return True, len(sk.steps)
+
+    def _plan_loop(self, task: str, history: list[str], traj: list) -> bool:
+        for rnd in range(self.cfg.max_rounds):
+            p = self.observe()
+            t0 = time.monotonic()
+            summary = ax.summarize(p.ax_nodes()) if ax.is_trusted() else ""
+            plan = self.planner.plan(task, p.frame, p.info, summary, history)
+            dt = (time.monotonic() - t0) * 1000
+            self.say(f"🧠 L2 round {rnd + 1} ({dt:.0f} ms) [{plan.status}] {plan.thought}")
+            if self.log:
+                self.log.log({"event": "plan", "round": rnd + 1, "ms": dt, "status": plan.status,
+                              "thought": plan.thought, "steps": [s.to_dict() for s in plan.steps]})
+            if plan.status == "fail":
+                return False
+            if not plan.steps:
+                if plan.status == "done":
+                    return True
+                history.append("(planner returned no steps)")
+                continue
+            all_ok = True
+            for st in plan.steps:
+                r = self.execute(st)
+                history.append(f"{st.describe()} -> {'OK' if r.ok else 'FAILED: ' + r.msg}")
+                if not r.ok:
+                    all_ok = False
+                    break
+                traj.append((st, None, r.hit, r.before))
+            if all_ok and plan.status == "done":
+                return True
+        return False
+
+    def _save_skill(self, key: str, task: str, params: dict, bundle: str, traj: list) -> None:
+        sk = Skill(key=key, task=normalize_task(task, params), bundle=bundle)
+        for i, (st, anchor, hit, before) in enumerate(traj):
+            d = st.to_dict()
+            for k in ("label", "target", "text"):
+                d[k] = templatize(d.get(k), params)
+            if isinstance(d.get("expect"), dict) and d["expect"].get("value"):
+                d["expect"] = {**d["expect"], "value": templatize(d["expect"]["value"], params)}
+            if anchor is None and hit is not None and before is not None:
+                anchor = self.skills.make_anchor(key, i, hit, before)
+            sk.steps.append(SkillStep(d, anchor))
+        self.skills.save(sk)
+        self.say(f"💾 saved L0 skill {key} ({len(sk.steps)} steps) — next run of this task will replay without the LLM")
