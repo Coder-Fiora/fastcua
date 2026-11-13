@@ -88,7 +88,21 @@ class Agent:
     def execute(self, step: Step, anchor: Anchor | None = None) -> StepResult:
         t_all = time.monotonic()
         tm: dict[str, float] = {}
-        self.safety.check()
+        pre_app, pre_bundle = _frontmost()
+        paused = self.safety.check()
+        if paused and step.action != "open_app":
+            cur_app, cur_bundle = _frontmost()
+            if pre_bundle and cur_bundle and cur_bundle != pre_bundle:
+                res = StepResult(False, step, f"focus changed ({pre_app} -> {cur_app}) during user pause")
+                self._report(res)
+                return res
+        if step.app and step.action != "open_app":
+            cur_app, cur_bundle = _frontmost()
+            q = step.app.lower()
+            if q not in cur_app.lower() and q not in cur_bundle.lower():
+                res = StepResult(False, step, f"expected app {step.app!r}, got {cur_app!r}")
+                self._report(res)
+                return res
         flagged = step.dangerous or (step.action in ("click", "double_click") and looks_dangerous(step.label, step.target))
         if not self.safety.approve(step.describe(), flagged):
             return StepResult(False, step, "rejected by user")
@@ -194,7 +208,10 @@ class Agent:
             self.input.scroll(x, y, step.scroll or -5)
             return "scroll"
         if a == "open_app":
-            subprocess.run(["open", "-a", step.text or ""], check=True, capture_output=True, timeout=10)
+            cmd = ["open", "-a", step.text or ""]
+            if step.url:
+                cmd.append(step.url)
+            subprocess.run(cmd, check=True, capture_output=True, timeout=10)
             return "open-app"
         if a == "wait":
             try:
@@ -230,6 +247,11 @@ class Agent:
         if typ == "text_disappears" and val:
             return (True, "verified") if not after.has_text(val) else (False, f"text {val!r} still present")
         if typ == "changes":
+            if step.action == "open_app" and step.text:
+                app, bundle = _frontmost()
+                q = step.text.lower().replace(".app", "")
+                if q and q not in app.lower() and q not in bundle.lower():
+                    return False, f"expected {step.text!r} frontmost, got {app!r}"
             if changed:
                 return True, "changed"
             if step.action in ("hotkey", "type", "scroll", "open_app", "wait"):

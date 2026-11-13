@@ -22,6 +22,8 @@ class Step:
     target: str | None = None    # visual description of the target (for VLM grounding)
     role: str | None = None      # optional AX role hint: button, textfield, menuitem...
     text: str | None = None      # for type; app name for open_app
+    url: str | None = None       # optional URL for open_app
+    app: str | None = None       # optional expected frontmost app/bundle guard
     keys: list[str] = field(default_factory=list)  # for hotkey
     replace: bool = False        # type: replace existing field content
     scroll: int = -5             # scroll amount (lines); <0 = down

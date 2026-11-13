@@ -70,8 +70,8 @@ class Safety:
         since_ours = time.monotonic() - self._last_inject if self._last_inject else 1e9
         return idle + margin < since_ours
 
-    def check(self) -> None:
-        """Call before every action."""
+    def check(self) -> bool:
+        """Call before every action. Returns True if we paused for user input."""
         if self._killed.is_set():
             raise Aborted("kill hotkey pressed")
         if self.failsafe_corner:
@@ -92,6 +92,8 @@ class Safety:
             p = Q.CGEventGetLocation(Q.CGEventCreate(None))
             if self.failsafe_corner and p.x <= 2 and p.y <= 2:
                 raise Aborted("failsafe: mouse moved to top-left corner")
+            return True
+        return False
 
     def approve(self, description: str, flagged: bool) -> bool:
         if not (flagged and self.confirm_dangerous):
