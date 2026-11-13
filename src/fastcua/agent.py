@@ -232,7 +232,7 @@ class Agent:
         if typ == "changes":
             if changed:
                 return True, "changed"
-            if step.action in ("hotkey", "type", "scroll", "open_app"):
+            if step.action in ("hotkey", "type", "scroll", "open_app", "wait"):
                 return True, "no visible change (accepted)"
             return False, "screen did not change"
         return True, "ok"
@@ -250,20 +250,22 @@ class Agent:
                           "timings": t, "shot": self.log.shot(r.before.frame if r.before else None, r.step.action)})
 
     # ------------------------------------------------------------------ task loop
-    def run(self, task: str, params: dict[str, str] | None = None, use_skills: bool = True) -> bool:
+    def run(self, task: str, params: dict[str, str] | None = None, use_skills: bool = True,
+            steps: list[Step] | None = None, replay_only: bool = False) -> bool:
         params = params or {}
         self.log = RunLog(self.cfg.runs_dir, task, self.cfg.save_screenshots)
         hk = self.safety.start_hotkey()
         self.say(f"▶ {task}\n  safety: failsafe=top-left corner, kill hotkey={'ctrl+alt+cmd+k' if hk else 'n/a'}, Ctrl-C")
         t_start = time.monotonic()
         p = self.observe(fresh=True)
-        key = SkillStore.make_key(normalize_task(task, params), p.info.get("bundle", ""))
+        task_norm = normalize_task(task, params)
+        key = SkillStore.make_key(task_norm, p.info.get("bundle", ""))
         history: list[str] = []
         traj: list[tuple[Step, Anchor | None, Hit | None, Perception | None]] = []
         success = False
         replay_stats = (0, 0)
         try:
-            sk = self.skills.load(key) if use_skills else None
+            sk = self.skills.find_for_task(task_norm, p.info.get("bundle", "")) if use_skills else None
             if sk:
                 self.say(f"⚡ L0 skill hit ({len(sk.steps)} steps, {sk.successes} past successes) — replaying")
                 ok, n = self._replay(sk, params, history, traj)
@@ -276,9 +278,12 @@ class Agent:
                     sk.failures += 1
                     self.skills.save(sk)
                     history.append(f"(cached replay stopped at step {n + 1}; continue from the current screen)")
-                    self.say(f"  L0 replay broke at step {n + 1} → falling back to L2 planner")
-            if not success:
-                success = self._plan_loop(task, history, traj)
+                    self.say(f"  L0 replay broke at step {n + 1}" + ("" if replay_only else " → falling back"))
+            if not success and not replay_only:
+                if steps is not None:
+                    success = self._run_steps(steps, history, traj)
+                else:
+                    success = self._plan_loop(task, history, traj)
             fully_replayed = replay_stats[1] > 0 and replay_stats[0] == replay_stats[1]
             if success and traj and use_skills and not fully_replayed:
                 self._save_skill(key, task, params, p.info.get("bundle", ""), traj)
@@ -310,6 +315,15 @@ class Agent:
                 return False, i
             traj.append((step, ss.anchor, r.hit, r.before))
         return True, len(sk.steps)
+
+    def _run_steps(self, steps: list[Step], history: list[str], traj: list) -> bool:
+        for st in steps:
+            r = self.execute(st)
+            history.append(f"{st.describe()} -> {'OK' if r.ok else 'FAILED: ' + r.msg}")
+            if not r.ok:
+                return False
+            traj.append((st, None, r.hit, r.before))
+        return True
 
     def _plan_loop(self, task: str, history: list[str], traj: list) -> bool:
         for rnd in range(self.cfg.max_rounds):

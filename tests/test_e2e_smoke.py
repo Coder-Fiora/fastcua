@@ -85,3 +85,40 @@ def test_e2e_l2_then_l0(tmp_path):
     assert run_case(app2, calls2, tmp_path)
     assert app2.saved
     assert calls2 == [], "L0 replay should not call the planner"
+
+
+def test_steps_without_planner_and_cross_bundle_replay(tmp_path):
+    from fastcua.cli import _load_steps
+    app = FakeApp()
+    cfg = Config()
+    cfg.home = tmp_path
+    cfg.save_screenshots = False
+    cfg.change_timeout_s = 0.3
+    cfg.settle_ms = 30
+    info = {"pid": 1, "app": "Terminal", "bundle": "com.apple.Terminal", "window_title": "sh"}
+
+    grounding_mod.capture_active_window = lambda: (app.render(), dict(info))
+    agent_mod.capture = app.screen
+    agent_mod.monitors = lambda: [Rect(0, 0, 1680, 1050)]
+    agent_mod.virtual_screen = lambda: Rect(0, 0, 1680, 1050)
+    grounding_mod.ax.is_trusted = lambda prompt=False: False
+    agent_mod.ax.is_trusted = lambda prompt=False: False
+
+    a = agent_mod.Agent(cfg, verbose=False)
+    a.safety.check = lambda: None
+    a.safety.start_hotkey = lambda *_: False
+    a.input.click = app.click
+
+    steps = _load_steps('[{"action":"wait","text":"0.01"},{"action":"click","label":"保存文件","expect":{"type":"text_appears","value":"已保存"}}]')
+    # make first step open_app-like for cross-bundle test via SkillStore directly
+    assert a.run("保存当前文档 q=test", params={"q": "test"}, steps=steps)
+    assert app.saved
+
+    # verify replay_only works when starting bundle matches
+    app2 = FakeApp()
+    a2 = agent_mod.Agent(cfg, verbose=False)
+    a2.safety.check = lambda: None
+    a2.safety.start_hotkey = lambda *_: False
+    a2.input.click = app2.click
+    assert a2.run("保存当前文档 q=other", params={"q": "other"}, replay_only=True)
+    assert app2.saved

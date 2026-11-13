@@ -5,6 +5,7 @@ Requires: System Settings → Privacy & Security → Accessibility (for the term
 """
 from __future__ import annotations
 
+from collections import deque
 import time
 from dataclasses import dataclass, field
 from typing import Any, Iterator
@@ -54,11 +55,12 @@ class AXNode:
     rect: Rect | None
     depth: int
     actions: tuple[str, ...] = ()
+    placeholder: str = ""
 
     @property
     def label(self) -> str:
         """Best human-visible label."""
-        for s in (self.title, self.desc, self.value if self.role not in TEXT_ROLES else "", self.ident):
+        for s in (self.title, self.desc, self.placeholder, self.value if self.role not in TEXT_ROLES else "", self.ident):
             if s:
                 return s
         return ""
@@ -119,16 +121,17 @@ def _node(el, depth: int) -> AXNode:
         desc=_s(_attr(el, "AXDescription")), value=_s(_attr(el, "AXValue")),
         ident=_s(_attr(el, "AXIdentifier")), rect=_point_size(el), depth=depth,
         actions=tuple(acts or ()) if err == 0 else (),
+        placeholder=_s(_attr(el, "AXPlaceholderValue")),
     )
 
 
 def walk(root, max_nodes: int = 4000, time_budget_s: float = 0.35, clip: Rect | None = None) -> Iterator[AXNode]:
     """BFS over the AX tree with node + time budget (big trees can take seconds otherwise)."""
     t0 = time.monotonic()
-    queue: list[tuple[Any, int]] = [(root, 0)]
+    queue: deque[tuple[Any, int]] = deque([(root, 0)])
     n = 0
     while queue and n < max_nodes and time.monotonic() - t0 < time_budget_s:
-        el, d = queue.pop(0)
+        el, d = queue.popleft()
         node = _node(el, d)
         n += 1
         if clip is not None and node.rect is not None and node.rect.w > 0 and node.rect.intersect(clip) is None:
@@ -169,7 +172,7 @@ def match_score(node: AXNode, label: str, role_hint: str | None = None) -> float
         return 0.0
     q = _norm(label)
     best = 0.0
-    for s, weight in ((node.title, 1.0), (node.desc, 0.95), (node.ident, 0.8), (node.value, 0.75)):
+    for s, weight in ((node.title, 1.0), (node.desc, 0.95), (node.placeholder, 0.9), (node.ident, 0.8), (node.value, 0.75)):
         if not s:
             continue
         t = _norm(s)

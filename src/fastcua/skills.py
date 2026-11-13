@@ -115,6 +115,16 @@ class SkillStore:
                 pass
         return out
 
+    def find_for_task(self, task_norm: str, bundle: str) -> Skill | None:
+        """Match exact (task, bundle) first; fall back to cross-bundle skills that start with open_app."""
+        sk = self.load(self.make_key(task_norm, bundle))
+        if sk is not None:
+            return sk
+        cands = [s for s in self.list() if s.task == task_norm and s.steps and s.steps[0].step.get("action") == "open_app"]
+        if not cands:
+            return None
+        return max(cands, key=lambda s: (s.successes - s.failures, s.updated))
+
     # -------- recording --------
     def make_anchor(self, key: str, idx: int, hit: Hit, p: Perception) -> Anchor:
         a = Anchor()

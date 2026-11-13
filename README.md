@@ -43,7 +43,12 @@ export FASTCUA_GROUNDER_COORD_MODE=abs            # Qwen2.5-VL 用 abs（图像�
 # 调试 L1 定位：3 秒内切到目标窗口，看能不能找到“保存”、耗时多少、走的哪一路
 uv run fastcua locate "保存" --delay 3 --move
 
-# 执行任务（第一次走 L2；成功后自动保存为 L0 技能）
+# Agent 协同模式（无需配置 FASTCUA_PLANNER_MODEL，适合由 Antigravity / 外部调度器驱动）
+uv run fastcua observe
+uv run fastcua act '[{"action":"open_app","text":"Safari"},{"action":"hotkey","keys":["cmd","l"]},{"action":"type","text":"https://www.google.com"},{"action":"hotkey","keys":["return"]}]'
+uv run fastcua replay "打开 Safari 搜索 gpt" -p q=claude
+
+# 执行任务（第一次走 L2；成功后自动保存为 L0 技能；也可用 --steps 直接传入动作序列）
 uv run fastcua run "在备忘录里新建一条笔记，内容是 买牛奶" --delay 2
 
 # 参数化：同一流程换参数也能命中 L0 技能

@@ -105,8 +105,8 @@ class Input:
         for c in reversed(mod_codes):
             self._key(c, False, 0)
 
-    def type_unicode(self, text: str, chunk: int = 16) -> None:
-        """Inject text as a unicode payload: bypasses the active input method (Chinese IME won't intercept)."""
+    def type_unicode(self, text: str, chunk: int = 1) -> None:
+        """Inject text as unicode payloads: bypasses active IME, chunk=1 for max app compatibility."""
         for i in range(0, len(text), chunk):
             part = text[i:i + chunk]
             n = len(part.encode("utf-16-le")) // 2
@@ -114,7 +114,7 @@ class Input:
                 ev = Q.CGEventCreateKeyboardEvent(self._src, 0, down)
                 Q.CGEventKeyboardSetUnicodeString(ev, n, part)
                 self._post(ev)
-            time.sleep(0.002)
+            time.sleep(0.001)
 
     def paste_text(self, text: str, restore_after_s: float = 0.4) -> None:
         """Clipboard paste with save/restore of the user's clipboard."""
@@ -143,6 +143,7 @@ class Input:
                 pb.writeObjects_(items)
 
         threading.Thread(target=restore, daemon=True).start()
+        time.sleep(0.02)
 
     def type_text(self, text: str, paste_threshold: int = 24) -> str:
         if len(text) > paste_threshold or "\n" in text:
