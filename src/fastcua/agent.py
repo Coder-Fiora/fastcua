@@ -49,7 +49,7 @@ def _frontmost() -> tuple[str, str]:
 
 
 class Agent:
-    def __init__(self, cfg: Config | None = None, verbose: bool = True):
+    def __init__(self, cfg: Config | None = None, verbose: bool = True, warmup: bool = False):
         self.cfg = cfg or Config()
         c = self.cfg
         self.safety = Safety(c.failsafe_corner, c.pause_on_user_input, c.confirm_dangerous)
@@ -60,28 +60,43 @@ class Agent:
         self.perc: Perception | None = None
         self.verbose = verbose
         self.log: RunLog | None = None
-        self._warmup()
+        if warmup:
+            self._warmup()
+
+    def configure(self, cfg: Config) -> None:
+        """Update config (e.g. per-request env overrides in daemon) without losing safety._last_inject."""
+        self.cfg = cfg
+        self.safety.failsafe_corner = cfg.failsafe_corner
+        self.safety.pause_on_user_input = cfg.pause_on_user_input
+        self.safety.confirm_dangerous = cfg.confirm_dangerous
+        self.input.hold = cfg.click_hold_ms / 1000
+        self.grounder = Grounder(cfg)
+        self.planner = Planner(cfg.planner, cfg.planner_max_side)
+        self.skills = SkillStore(cfg.skills_dir)
 
     def _warmup(self) -> None:
-        """Vision OCR's first call pays ~200ms model load; do it in the background at startup."""
+        """Warm Vision OCR (both fast and accurate models) in the background once at daemon start."""
         import numpy as np
         from . import ocr
         from .geometry import Frame
         from .grounding import _pool
-        _pool.submit(lambda: ocr.recognize(Frame(np.full((64, 256, 3), 255, np.uint8), 0, 0, 1.0),
-                                           self.cfg.ocr_languages, self.cfg.ocr_accurate))
+        dummy = Frame(np.full((64, 256, 3), 255, np.uint8), 0, 0, 1.0)
+        _pool.submit(lambda: ocr.recognize(dummy, ("en-US",), False))
+        _pool.submit(lambda: ocr.recognize(dummy, self.cfg.ocr_languages, True))
 
     def say(self, *a):
         if self.verbose:
             print(*a, flush=True)
 
-    def observe(self, fresh: bool = False) -> Perception:
+    def observe(self, fresh: bool = False, ax_on: bool = True, ocr_on: bool = False) -> Perception:
         if fresh or self.perc is None:
-            self.perc = Perception(self.cfg).prefetch()
+            self.perc = Perception(self.cfg).prefetch(ax_on=ax_on, ocr_on=ocr_on)
+        elif ax_on:
+            self.perc.ax_future()
         return self.perc
 
     # ------------------------------------------------------------------ step execution
-    def execute(self, step: Step, anchor: Anchor | None = None) -> StepResult:
+    def execute(self, step: Step, anchor: Anchor | None = None, *, prefetch_next: bool = True) -> StepResult:
         t_all = time.monotonic()
         tm: dict[str, float] = {}
         pre_app, pre_bundle = _frontmost()
@@ -107,7 +122,14 @@ class Agent:
         force_mouse = False
         last = StepResult(False, step, "not executed")
         for attempt in range(attempts):
-            p = self.observe(fresh=attempt > 0)
+            if step.action == "open_app":
+                p = Perception(self.cfg) if self.perc is None else self.perc
+                baseline = None
+                region = virtual_screen()
+            else:
+                p = self.observe(fresh=attempt > 0, ax_on=step.needs_target)
+                region = p.frame.screen_rect
+                baseline = thumb(p.frame)
             hit = None
             if step.needs_target:
                 t0 = time.monotonic()
@@ -116,8 +138,10 @@ class Agent:
                 if hit is None:
                     hit = self.grounder.locate(step, p)
                 if hit is None and attempt == 0:
-                    p = self.observe(fresh=True)  # screen may have been stale
+                    p = self.observe(fresh=True, ax_on=True)  # screen may have been stale
                     hit = self.grounder.locate(step, p)
+                    region = p.frame.screen_rect
+                    baseline = thumb(p.frame)
                 tm["locate_ms"] = (time.monotonic() - t0) * 1000
                 if hit is None:
                     last = StepResult(False, step, "target not found", timings=tm, before=p)
@@ -125,9 +149,6 @@ class Agent:
                 if not virtual_screen().contains(hit.x, hit.y):
                     last = StepResult(False, step, f"target off-screen ({hit.x:.0f},{hit.y:.0f})", timings=tm, before=p)
                     continue
-
-            region = _monitor_for(p.frame.screen_rect)
-            baseline = thumb(capture(region)) if step.action != "open_app" else None
 
             t0 = time.monotonic()
             try:
@@ -145,15 +166,26 @@ class Agent:
                 region = _monitor_for(self._wait_app(step.text or "").expand(0))
             wr = wait_change_and_settle(
                 lambda: capture(region), baseline,
-                change_timeout_s=0.2 if exp_type == "none" else self.cfg.change_timeout_s,
+                change_timeout_s=0.15 if exp_type == "none" else self.cfg.change_timeout_s,
                 settle_ms=self.cfg.settle_ms, poll_ms=self.cfg.poll_ms, threshold=self.cfg.diff_threshold,
                 max_total_s=8.0 if step.action == "open_app" else 4.0,
             )
             tm["settle_ms"] = wr.elapsed_ms
 
-            # ---- verify postcondition ----
+            # ---- verify postcondition (reuse settled frame when window unchanged!) ----
             t0 = time.monotonic()
-            after = self.observe(fresh=True)  # also prefetches AX/OCR for the next step
+            need_text = exp_type in ("text_appears", "text_disappears")
+            if step.action != "open_app" and wr.frame is not None:
+                cur_rect, cur_info = frontmost_window()
+                if cur_rect is not None and abs(cur_rect.x - region.x) < 1 and abs(cur_rect.y - region.y) < 1 and abs(cur_rect.w - region.w) < 1 and abs(cur_rect.h - region.h) < 1:
+                    cur_info["window_rect"] = cur_rect
+                    after = Perception(self.cfg, frame=wr.frame, info=cur_info).prefetch(
+                        ax_on=(prefetch_next or need_text), ocr_on=False)
+                    self.perc = after
+                else:
+                    after = self.observe(fresh=True, ax_on=(prefetch_next or need_text))
+            else:
+                after = self.observe(fresh=True, ax_on=(prefetch_next or need_text))
             ok, why = self._verify(step, wr.changed, after)
             tm["verify_ms"] = (time.monotonic() - t0) * 1000
             tm["total_ms"] = (time.monotonic() - t_all) * 1000
@@ -173,7 +205,8 @@ class Agent:
         if a in ("click", "double_click", "right_click"):
             n = hit.node if hit else None
             if (a == "click" and not force_mouse and self.cfg.prefer_ax_actions and n is not None
-                    and n.role in PRESSABLE and "AXPress" in n.actions and ax.press(n)):
+                    and n.role in PRESSABLE and "AXPress" in ax.actions_of(n) and ax.press(n)):
+                self.safety.note_inject()
                 return "ax-press"
             self.safety.check()
             self.input.click(hit.x, hit.y, "right" if a == "right_click" else "left", 2 if a == "double_click" else 1)

@@ -64,11 +64,15 @@ class Safety:
         return float(Q.CGEventSourceSecondsSinceLastEventType(
             Q.kCGEventSourceStateHIDSystemState, Q.kCGAnyInputEventType))
 
-    def user_active(self, margin: float = 0.08) -> bool:
-        """True if there was input more recent than our own last injection."""
+    def user_active(self, margin: float = 0.08, active_window_s: float = 0.35) -> bool:
+        """True only if HID input happened very recently AND wasn't our own injection."""
         idle = self._seconds_since_hid_input()
-        since_ours = time.monotonic() - self._last_inject if self._last_inject else 1e9
-        return idle + margin < since_ours
+        if idle > active_window_s:
+            return False
+        if self._last_inject:
+            since_ours = time.monotonic() - self._last_inject
+            return idle + margin < since_ours
+        return True
 
     def check(self) -> bool:
         """Call before every action. Returns True if we paused for user input."""
@@ -80,13 +84,13 @@ class Safety:
                 raise Aborted("failsafe: mouse moved to top-left corner")
         if self.pause_on_user_input and self.user_active():
             t0 = time.monotonic()
-            print("[safety] user input detected — pausing until idle 1.5s ...")
-            while self._seconds_since_hid_input() < 1.5:
+            print("[safety] user input detected — pausing until idle 0.8s ...", flush=True)
+            while self._seconds_since_hid_input() < 0.8:
                 if self._killed.is_set():
                     raise Aborted("kill hotkey pressed")
                 if time.monotonic() - t0 > 120:
                     raise Aborted("user kept interacting; aborting")
-                time.sleep(0.1)
+                time.sleep(0.05)
             self._last_inject = time.monotonic()
             # re-check failsafe after the pause
             p = Q.CGEventGetLocation(Q.CGEventCreate(None))

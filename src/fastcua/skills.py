@@ -161,7 +161,8 @@ class SkillStore:
                 return Hit(n.rect.cx, n.rect.cy, "anchor-ax", 0.95, n.rect, n, (time.monotonic() - t0) * 1000)
         label = step.label or a.label
         if label:
-            for sc, r, text in ocr.find(label, p.ocr_lines(), p.frame):
+            need_acc = p.cfg.ocr_accurate or not label.isascii()
+            for sc, r, text in ocr.find(label, p.ocr_lines(accurate=need_acc), p.frame):
                 if sc >= 0.6 and near(r.cx, r.cy):
                     return Hit(r.cx, r.cy, "anchor-ocr", 0.9, r, None, (time.monotonic() - t0) * 1000, text)
         if a.tpl and (self.root / a.tpl).exists():

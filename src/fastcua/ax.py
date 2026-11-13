@@ -1,7 +1,7 @@
-"""macOS Accessibility (AX) tree: fast structured perception + direct control actions.
+"""macOS Accessibility (AX) tree: fast batched perception + direct control actions.
 
-AX coordinates are global screen points (top-left origin) — same space as CGEvent.
-Requires: System Settings → Privacy & Security → Accessibility (for the terminal / python).
+Uses AXUIElementCopyMultipleAttributeValues (1 Mach IPC per node instead of ~10) and
+fetches AXActionNames lazily only on the matched target node.
 """
 from __future__ import annotations
 
@@ -19,6 +19,11 @@ ACTION_ROLES = {"AXButton", "AXMenuItem", "AXMenuBarItem", "AXCheckBox", "AXRadi
                 "AXLink", "AXTab", "AXTabButton", "AXCell", "AXRow", "AXStaticText", "AXImage", "AXDisclosureTriangle",
                 "AXMenuButton", "AXToolbarButton", "AXSegment"} | TEXT_ROLES
 
+_BATCH_ATTRS = (
+    "AXRole", "AXTitle", "AXDescription", "AXValue", "AXIdentifier",
+    "AXPosition", "AXSize", "AXPlaceholderValue", "AXChildren",
+)
+
 
 def is_trusted(prompt: bool = False) -> bool:
     if prompt:
@@ -27,20 +32,31 @@ def is_trusted(prompt: bool = False) -> bool:
     return bool(AS.AXIsProcessTrusted())
 
 
+def _is_ax_error(v) -> bool:
+    return type(v).__name__ == "AXValueRef" and AS.AXValueGetType(v) == AS.kAXValueAXErrorType
+
+
 def _attr(el, name: str) -> Any:
     err, val = AS.AXUIElementCopyAttributeValue(el, name, None)
     return val if err == 0 else None
 
 
-def _point_size(el) -> Rect | None:
-    p, s = _attr(el, "AXPosition"), _attr(el, "AXSize")
-    if p is None or s is None:
+def _point_size_from(p, s) -> Rect | None:
+    if p is None or s is None or type(p).__name__ != "AXValueRef" or type(s).__name__ != "AXValueRef":
         return None
     ok1, pt = AS.AXValueGetValue(p, AS.kAXValueCGPointType, None)
     ok2, sz = AS.AXValueGetValue(s, AS.kAXValueCGSizeType, None)
     if not (ok1 and ok2):
         return None
     return Rect(float(pt.x), float(pt.y), float(sz.width), float(sz.height))
+
+
+def _s(v) -> str:
+    if v is None or _is_ax_error(v):
+        return ""
+    if isinstance(v, (str, int, float)):
+        return str(v)[:200]
+    return ""
 
 
 @dataclass
@@ -72,15 +88,14 @@ class AXNode:
         return {"role": self.role, "title": self.title, "desc": self.desc, "ident": self.ident}
 
 
-def _s(v) -> str:
-    if v is None:
-        return ""
-    if isinstance(v, (str, int, float)):
-        return str(v)[:200]
-    try:
-        return str(v)[:200]
-    except Exception:
-        return ""
+def actions_of(node: AXNode) -> tuple[str, ...]:
+    """Fetch supported AX actions lazily (only needed for the single clicked element)."""
+    if node.actions:
+        return node.actions
+    err, acts = AS.AXUIElementCopyActionNames(node.element, None)
+    if err == 0 and acts:
+        node.actions = tuple(acts)
+    return node.actions
 
 
 def frontmost_pid() -> int | None:
@@ -91,7 +106,7 @@ def frontmost_pid() -> int | None:
 
 def app_element(pid: int):
     el = AS.AXUIElementCreateApplication(pid)
-    AS.AXUIElementSetMessagingTimeout(el, 0.25)  # never hang on a frozen app
+    AS.AXUIElementSetMessagingTimeout(el, 0.2)
     return el
 
 
@@ -114,48 +129,54 @@ def focused_element():
     return _attr(sys_el, "AXFocusedUIElement")
 
 
-def _node(el, depth: int) -> AXNode:
-    err, acts = AS.AXUIElementCopyActionNames(el, None)
+def _node_and_children(el, depth: int) -> tuple[AXNode, Any]:
+    err, vals = AS.AXUIElementCopyMultipleAttributeValues(el, _BATCH_ATTRS, 0, None)
+    if err != 0 or not vals or len(vals) < len(_BATCH_ATTRS):
+        return AXNode(el, _s(_attr(el, "AXRole")), _s(_attr(el, "AXTitle")),
+                      _s(_attr(el, "AXDescription")), _s(_attr(el, "AXValue")),
+                      _s(_attr(el, "AXIdentifier")), _point_size_from(_attr(el, "AXPosition"), _attr(el, "AXSize")),
+                      depth, (), _s(_attr(el, "AXPlaceholderValue"))), _attr(el, "AXChildren")
+    role, title, desc, value, ident, pos, size, ph, kids = vals
+    if kids is None or _is_ax_error(kids) or isinstance(kids, (str, bytes)):
+        kids = None
     return AXNode(
-        element=el, role=_s(_attr(el, "AXRole")), title=_s(_attr(el, "AXTitle")),
-        desc=_s(_attr(el, "AXDescription")), value=_s(_attr(el, "AXValue")),
-        ident=_s(_attr(el, "AXIdentifier")), rect=_point_size(el), depth=depth,
-        actions=tuple(acts or ()) if err == 0 else (),
-        placeholder=_s(_attr(el, "AXPlaceholderValue")),
-    )
+        element=el, role=_s(role), title=_s(title), desc=_s(desc),
+        value=_s(value), ident=_s(ident), rect=_point_size_from(pos, size),
+        depth=depth, actions=(), placeholder=_s(ph),
+    ), kids
 
 
-def walk(root, max_nodes: int = 4000, time_budget_s: float = 0.35, clip: Rect | None = None) -> Iterator[AXNode]:
-    """BFS over the AX tree with node + time budget (big trees can take seconds otherwise)."""
+def walk(root, max_nodes: int = 4000, time_budget_s: float = 0.25, clip: Rect | None = None) -> Iterator[AXNode]:
+    """BFS over the AX tree with node + time budget."""
     t0 = time.monotonic()
     queue: deque[tuple[Any, int]] = deque([(root, 0)])
     n = 0
     while queue and n < max_nodes and time.monotonic() - t0 < time_budget_s:
         el, d = queue.popleft()
-        node = _node(el, d)
+        node, kids = _node_and_children(el, d)
         n += 1
         if clip is not None and node.rect is not None and node.rect.w > 0 and node.rect.intersect(clip) is None:
             continue  # off-screen subtree
         yield node
-        kids = _attr(el, "AXChildren")
         if kids:
             queue.extend((k, d + 1) for k in kids)
 
 
-def snapshot(pid: int | None = None, *, include_menubar: bool = False, **kw) -> list[AXNode]:
+def snapshot(pid: int | None = None, *, include_menubar: bool = False, menubar_only: bool = False, **kw) -> list[AXNode]:
     pid = pid or frontmost_pid()
     if pid is None:
         return []
     app = app_element(pid)
     roots = []
-    w = _attr(app, "AXFocusedWindow")
-    if w is not None:
-        roots.append(w)
-    if include_menubar:
+    if not menubar_only:
+        w = _attr(app, "AXFocusedWindow")
+        if w is not None:
+            roots.append(w)
+    if include_menubar or menubar_only:
         mb = _attr(app, "AXMenuBar")
         if mb is not None:
             roots.append(mb)
-    if not roots:
+    if not roots and not menubar_only:
         roots.append(app)
     out: list[AXNode] = []
     for r in roots:
@@ -195,7 +216,6 @@ def match_score(node: AXNode, label: str, role_hint: str | None = None) -> float
 def find(label: str, nodes: list[AXNode], role_hint: str | None = None) -> list[tuple[float, AXNode]]:
     scored = [(match_score(n, label, role_hint), n) for n in nodes]
     scored = [x for x in scored if x[0] > 0]
-    # prefer higher score, then smaller (more specific) element
     scored.sort(key=lambda x: (-x[0], (x[1].rect.w * x[1].rect.h) if x[1].rect else 1e12))
     return scored
 

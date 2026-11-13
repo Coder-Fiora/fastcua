@@ -19,7 +19,7 @@ def thumb(frame: Frame, masks: list[Rect] | None = None) -> np.ndarray:
     f = THUMB_W / w if w > THUMB_W else 1.0
     g = cv2.cvtColor(frame.image, cv2.COLOR_RGB2GRAY)
     if f != 1.0:
-        g = cv2.resize(g, (max(1, int(w * f)), max(1, int(h * f))), interpolation=cv2.INTER_AREA)
+        g = cv2.resize(g, (max(1, int(w * f)), max(1, int(h * f))), interpolation=cv2.INTER_NEAREST)
     if masks:
         sr = frame.screen_rect
         sx, sy = g.shape[1] / sr.w, g.shape[0] / sr.h

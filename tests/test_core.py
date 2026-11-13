@@ -109,3 +109,24 @@ def test_params_templating_roundtrip():
     assert normalize_task("在 Safari 搜索 天气预报", params) == "在 Safari 搜索 {q}"
     t = templatize("天气预报", params)
     assert t == "{q}" and fill(t, {"q": "股票"}) == "股票"
+
+
+def test_safety_user_active_does_not_false_trigger_when_idle():
+    from fastcua.safety import Safety
+    s = Safety()
+    s._seconds_since_hid_input = lambda: 2.0  # user idle 2s -> never block even when _last_inject == 0
+    assert not s.user_active()
+    s._seconds_since_hid_input = lambda: 0.1  # user moved 100ms ago, before any inject -> active
+    assert s.user_active()
+    s.note_inject()
+    s._seconds_since_hid_input = lambda: 0.2  # 200ms ago, older than our inject (~0ms ago) -> ours
+    assert not s.user_active()
+
+
+def test_cli_client_imports_remain_stdlib_only():
+    import subprocess, sys
+    out = subprocess.check_output(
+        [sys.executable, "-c", "import sys, fastcua.cli; print('cv2' in sys.modules, 'numpy' in sys.modules, 'Quartz' in sys.modules)"],
+        text=True,
+    ).strip()
+    assert out == "False False False"

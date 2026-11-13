@@ -1,17 +1,85 @@
-"""fastcua CLI: doctor | observe | act | locate | run | replay | skills"""
+"""fastcua CLI: doctor | observe | act | locate | run | replay | skills | daemon.
+
+Top-level keeps stdlib-only imports so thin-client calls via the daemon start in ~15ms.
+"""
 from __future__ import annotations
 
 import argparse
 import json
-import statistics
+import os
+import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
 
-from .config import Config
 
+def _home_dir() -> Path:
+    return Path(os.environ.get("FASTCUA_HOME_DIR", str(Path.home() / ".fastcua")))
+
+
+def _sock_path() -> Path:
+    return _home_dir() / "daemon.sock"
+
+
+def _src_mtime() -> float:
+    root = Path(__file__).resolve().parent
+    return max((p.stat().st_mtime for p in root.glob("*.py")), default=0.0)
+
+
+def _rpc(op: str, payload: dict | None = None, timeout: float = 120.0) -> dict:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(str(_sock_path()))
+    with s:
+        msg = json.dumps({"op": op, **(payload or {})}, ensure_ascii=False) + "\n"
+        s.sendall(msg.encode())
+        chunks = []
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+            if b.endswith(b"\n"):
+                break
+        return json.loads(b"".join(chunks).decode())
+
+
+def _ensure_daemon() -> bool:
+    sp = _sock_path()
+    want_mtime = _src_mtime()
+    if sp.exists():
+        try:
+            pong = _rpc("ping", timeout=0.5)
+            if pong.get("ok") and abs(float(pong.get("mtime", 0)) - want_mtime) < 1e-3:
+                return True
+            _rpc("stop", timeout=0.5)  # stale code -> replace daemon
+            time.sleep(0.05)
+        except Exception:
+            sp.unlink(missing_ok=True)
+    log_path = _home_dir() / "daemon.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a") as lf:
+        subprocess.Popen(
+            [sys.executable, "-m", "fastcua.daemon"],
+            stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True,
+        )
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if sp.exists():
+            try:
+                if _rpc("ping", timeout=0.3).get("ok"):
+                    return True
+            except Exception:
+                pass
+        time.sleep(0.03)
+    return False
+
+
+# ------------------------------------------------------------------ heavy commands (lazy imports)
 
 def _bench(fn, n=10):
+    import statistics
     ts = []
     out = None
     for _ in range(n):
@@ -30,7 +98,7 @@ def _load_steps(spec: str):
     return [Step.from_dict(d) for d in data]
 
 
-def _print_observation(cfg: Config, *, p=None, full: bool = False, ocr_mode: str = "auto",
+def _print_observation(cfg, *, p=None, full: bool = False, ocr_mode: str = "auto",
                        out_path: Path | None = None) -> None:
     from . import ax, ocr
     from .capture import capture
@@ -38,7 +106,7 @@ def _print_observation(cfg: Config, *, p=None, full: bool = False, ocr_mode: str
 
     if p is None:
         frame = capture() if full else None
-        p = Perception(cfg, frame=frame, info={} if full else None).prefetch(ax_on=True, ocr_on=(ocr_mode == "always"))
+        p = Perception(cfg, frame=frame, info={} if full else None).prefetch(ax_on=True, ocr_on=False)
     shot_path = out_path or (cfg.home / "tmp" / "observe.jpg")
     shot_path.parent.mkdir(parents=True, exist_ok=True)
     shot_path.write_bytes(p.frame.resized(cfg.planner_max_side).encode_jpeg(80))
@@ -55,13 +123,13 @@ def _print_observation(cfg: Config, *, p=None, full: bool = False, ocr_mode: str
 
     run_ocr = ocr_mode == "always" or (ocr_mode == "auto" and len(ax_lines) < 6)
     if run_ocr:
-        lines = ocr.recognize(p.frame, cfg.ocr_languages, cfg.ocr_accurate)
+        lines = ocr.recognize(p.frame, cfg.ocr_languages, True)
         print(f"ocr ({len(lines)} lines):")
         for ln in lines[:80]:
             print(f"  ({ln.rect.cx:.0f},{ln.rect.cy:.0f}) {ln.text}")
 
 
-def cmd_doctor(args, cfg: Config) -> int:
+def cmd_doctor(args, cfg, agent=None) -> int:
     import Quartz
     from . import ax, ocr
     from .capture import capture, capture_active_window, frontmost_window, monitors
@@ -98,9 +166,9 @@ def cmd_doctor(args, cfg: Config) -> int:
     ms, _ = _bench(lambda: ocr.recognize(fr, ("en-US",), False), 3)
     print(f"  OCR fast/en (window)   : {ms:6.1f} ms")
     if tr:
-        ms, nodes = _bench(lambda: ax.snapshot(info.get("pid"), include_menubar=True,
+        ms, nodes = _bench(lambda: ax.snapshot(info.get("pid"), include_menubar=False,
                                                max_nodes=cfg.ax_max_nodes, time_budget_s=2.0), 3)
-        print(f"  AX snapshot            : {ms:6.1f} ms  ({len(nodes)} nodes)")
+        print(f"  AX snapshot (window)   : {ms:6.1f} ms  ({len(nodes)} nodes)")
     print("== models ==")
     print(f"  L2 planner : {cfg.planner.model or 'NOT SET (FASTCUA_PLANNER_MODEL)'} @ {cfg.planner.base_url}")
     print(f"  L1 grounder: {cfg.grounder.model or 'disabled (AX+OCR only)'} @ {cfg.grounder.base_url} "
@@ -113,7 +181,7 @@ def cmd_doctor(args, cfg: Config) -> int:
     return 0
 
 
-def cmd_observe(args, cfg: Config) -> int:
+def cmd_observe(args, cfg, agent=None) -> int:
     if args.delay:
         time.sleep(args.delay)
     ocr_mode = "always" if args.ocr else ("never" if args.no_ocr else "auto")
@@ -121,8 +189,9 @@ def cmd_observe(args, cfg: Config) -> int:
     return 0
 
 
-def cmd_act(args, cfg: Config) -> int:
+def cmd_act(args, cfg, agent=None) -> int:
     from .agent import Agent
+    from .capture import frontmost_window
     from .safety import Aborted
     from .skills import SkillStore, normalize_task
 
@@ -132,14 +201,16 @@ def cmd_act(args, cfg: Config) -> int:
         time.sleep(args.delay)
     steps = _load_steps(args.steps)
     params = dict(kv.split("=", 1) for kv in args.param or [])
-    a = Agent(cfg)
-    p0 = a.observe(fresh=True)
-    start_bundle = p0.info.get("bundle", "")
+    a = agent or Agent(cfg)
+    a.configure(cfg)
+    start_bundle = frontmost_window()[1].get("bundle", "") if args.skill else ""
     traj = []
     ok = True
     try:
-        for st in steps:
-            r = a.execute(st)
+        for i, st in enumerate(steps):
+            has_next_target = i + 1 < len(steps) and steps[i + 1].needs_target
+            is_last_observe = i == len(steps) - 1 and not args.no_observe
+            r = a.execute(st, prefetch_next=(has_next_target or is_last_observe))
             if not r.ok:
                 ok = False
                 break
@@ -158,7 +229,7 @@ def cmd_act(args, cfg: Config) -> int:
     return 0 if ok else 1
 
 
-def cmd_locate(args, cfg: Config) -> int:
+def cmd_locate(args, cfg, agent=None) -> int:
     from .grounding import Grounder, Perception
     from .plan import Step
     if args.delay:
@@ -181,7 +252,7 @@ def cmd_locate(args, cfg: Config) -> int:
     return 0
 
 
-def cmd_run(args, cfg: Config) -> int:
+def cmd_run(args, cfg, agent=None) -> int:
     from .agent import Agent
     params = dict(kv.split("=", 1) for kv in args.param or [])
     if args.yes_dangerous:
@@ -190,10 +261,12 @@ def cmd_run(args, cfg: Config) -> int:
         print(f"starting in {args.delay}s — focus the target app ...")
         time.sleep(args.delay)
     steps = _load_steps(args.steps) if args.steps else None
-    return 0 if Agent(cfg).run(args.task, params, use_skills=not args.no_skills, steps=steps) else 1
+    a = agent or Agent(cfg)
+    a.configure(cfg)
+    return 0 if a.run(args.task, params, use_skills=not args.no_skills, steps=steps) else 1
 
 
-def cmd_replay(args, cfg: Config) -> int:
+def cmd_replay(args, cfg, agent=None) -> int:
     from .agent import Agent
     from .skills import normalize_task
     params = dict(kv.split("=", 1) for kv in args.param or [])
@@ -201,7 +274,8 @@ def cmd_replay(args, cfg: Config) -> int:
         cfg.confirm_dangerous = False
     if args.delay:
         time.sleep(args.delay)
-    a = Agent(cfg)
+    a = agent or Agent(cfg)
+    a.configure(cfg)
     p = a.observe(fresh=True)
     sk = a.skills.find_for_task(normalize_task(args.task, params), p.info.get("bundle", ""))
     if sk is None:
@@ -213,7 +287,7 @@ def cmd_replay(args, cfg: Config) -> int:
     return 0 if ok else 1
 
 
-def cmd_skills(args, cfg: Config) -> int:
+def cmd_skills(args, cfg, agent=None) -> int:
     from .skills import SkillStore
     st = SkillStore(cfg.skills_dir)
     if args.action == "list":
@@ -228,8 +302,40 @@ def cmd_skills(args, cfg: Config) -> int:
     return 0
 
 
-def main(argv=None) -> int:
+def cmd_daemon(args) -> int:
+    sp = _sock_path()
+    if args.action == "start":
+        ok = _ensure_daemon()
+        print("daemon running" if ok else "failed to start daemon")
+        return 0 if ok else 1
+    if args.action == "stop":
+        if not sp.exists():
+            print("daemon not running")
+            return 0
+        try:
+            _rpc("stop", timeout=1.0)
+            print("stopped")
+        except Exception:
+            sp.unlink(missing_ok=True)
+            print("cleaned stale socket")
+        return 0
+    if args.action == "status":
+        if not sp.exists():
+            print("stopped")
+            return 1
+        try:
+            pong = _rpc("ping", timeout=0.5)
+            print(f"running pid={pong.get('pid')} stale={abs(float(pong.get('mtime', 0)) - _src_mtime()) >= 1e-3}")
+            return 0
+        except Exception as e:
+            print(f"unreachable ({e})")
+            return 1
+    return 1
+
+
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser("fastcua", description="Fast tiered computer-use agent for macOS")
+    ap.add_argument("--no-daemon", action="store_true", help="run directly in this process without the background daemon")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     d = sub.add_parser("doctor", help="check permissions + benchmark perception latency")
@@ -281,12 +387,49 @@ def main(argv=None) -> int:
     s.add_argument("action", choices=["list", "clear", "rm"])
     s.add_argument("key", nargs="?")
 
-    args = ap.parse_args(argv)
-    cfg = Config()
+    dm = sub.add_parser("daemon", help="manage the warm background daemon")
+    dm.add_argument("action", choices=["start", "stop", "status"])
+    return ap
+
+
+def dispatch(argv=None, cfg=None, agent=None) -> int:
+    from .config import Config
+    args = _build_parser().parse_args(argv)
+    if args.cmd == "daemon":
+        return cmd_daemon(args)
+    cfg = cfg or Config()
     return {
         "doctor": cmd_doctor, "observe": cmd_observe, "act": cmd_act,
         "locate": cmd_locate, "run": cmd_run, "replay": cmd_replay, "skills": cmd_skills,
-    }[args.cmd](args, cfg)
+    }[args.cmd](args, cfg, agent)
+
+
+_DAEMON_CMDS = {"observe", "act", "locate", "run", "replay"}
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args = _build_parser().parse_args(argv)
+    if args.cmd == "daemon":
+        return cmd_daemon(args)
+    use_daemon = (
+        args.cmd in _DAEMON_CMDS
+        and not args.no_daemon
+        and os.environ.get("FASTCUA_NO_DAEMON") != "1"
+        and not (args.cmd in ("act", "run") and getattr(args, "steps", None) == "-")
+    )
+    if use_daemon and _ensure_daemon():
+        env = {k: v for k, v in os.environ.items() if k.startswith(("FASTCUA_", "OPENAI_"))}
+        try:
+            resp = _rpc("cli", {"argv": argv, "env": env, "cwd": os.getcwd()}, timeout=180.0)
+            out = resp.get("out", "")
+            if out:
+                sys.stdout.write(out)
+                sys.stdout.flush()
+            return int(resp.get("code", 0))
+        except Exception:
+            pass  # fall back to local execution cleanly
+    return dispatch(argv)
 
 
 if __name__ == "__main__":

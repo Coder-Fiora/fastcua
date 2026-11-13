@@ -1,13 +1,13 @@
-"""L1 grounding: race AX tree / OCR / local VLM, take the first confident answer.
+"""L1 grounding: AX-first (10-40ms), then smart Fast/Accurate OCR + hedged local VLM.
 
-Perception results (AX snapshot, OCR) are cached per frame and can be prefetched in the
-background right after the screen settles, so they are usually ready before they're needed.
+Perception results (AX snapshot, OCR) are cached per frame; AX can be prefetched in the
+background right after the screen settles.
 """
 from __future__ import annotations
 
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from . import ax, ocr, vlm
 from .capture import capture_active_window
@@ -40,10 +40,11 @@ class Perception:
         self.frame = frame
         self.info = info or {}
         self._ax: Future | None = None
-        self._ocr: Future | None = None
+        self._ocr_fast: Future | None = None
+        self._ocr_acc: Future | None = None
         self.timings: dict[str, float] = {}
 
-    def prefetch(self, ax_on: bool = True, ocr_on: bool = True) -> "Perception":
+    def prefetch(self, ax_on: bool = True, ocr_on: bool = False) -> "Perception":
         if ax_on:
             self.ax_future()
         if ocr_on:
@@ -57,22 +58,27 @@ class Perception:
                 if not ax.is_trusted():
                     return []
                 pid = self.info.get("pid") or ax.frontmost_pid()
-                nodes = ax.snapshot(pid, include_menubar=True, max_nodes=self.cfg.ax_max_nodes,
+                nodes = ax.snapshot(pid, include_menubar=False, max_nodes=self.cfg.ax_max_nodes,
                                     time_budget_s=self.cfg.ax_time_budget_s)
                 self.timings["ax_ms"] = (time.monotonic() - t) * 1000
                 return nodes
             self._ax = _pool.submit(run)
         return self._ax
 
-    def ocr_future(self) -> Future:
-        if self._ocr is None:
+    def ocr_future(self, accurate: bool | None = None) -> Future:
+        acc = self.cfg.ocr_accurate if accurate is None else accurate
+        slot = "_ocr_acc" if acc else "_ocr_fast"
+        fut = getattr(self, slot)
+        if fut is None:
+            langs = self.cfg.ocr_languages if acc else ("en-US",)
             def run():
                 t = time.monotonic()
-                lines = ocr.recognize(self.frame, self.cfg.ocr_languages, self.cfg.ocr_accurate)
+                lines = ocr.recognize(self.frame, langs, acc)
                 self.timings["ocr_ms"] = (time.monotonic() - t) * 1000
                 return lines
-            self._ocr = _pool.submit(run)
-        return self._ocr
+            fut = _pool.submit(run)
+            setattr(self, slot, fut)
+        return fut
 
     def ax_nodes(self, timeout: float | None = 2.0) -> list[ax.AXNode]:
         try:
@@ -80,9 +86,9 @@ class Perception:
         except Exception:
             return []
 
-    def ocr_lines(self, timeout: float | None = 5.0) -> list[ocr.OCRLine]:
+    def ocr_lines(self, timeout: float | None = 5.0, accurate: bool | None = None) -> list[ocr.OCRLine]:
         try:
-            return self.ocr_future().result(timeout)
+            return self.ocr_future(accurate=accurate).result(timeout)
         except Exception:
             return []
 
@@ -91,10 +97,11 @@ class Perception:
         if not q:
             return False
         for n in self.ax_nodes():
-            for s in (n.title, n.desc, n.value):
+            for s in (n.title, n.desc, n.placeholder, n.value):
                 if s and q in "".join(s.lower().split()):
                     return True
-        return ocr.contains_text(self.ocr_lines(), text)
+        need_acc = self.cfg.ocr_accurate or not text.isascii()
+        return ocr.contains_text(self.ocr_lines(accurate=need_acc), text)
 
 
 class Grounder:
@@ -102,19 +109,22 @@ class Grounder:
         self.cfg = cfg
 
     def _ax_locate(self, step: Step, p: Perception) -> Hit | None:
-        if not step.label:
+        if not step.label or not ax.is_trusted():
             return None
         res = ax.find(step.label, p.ax_nodes(), step.role)
+        if not res and step.role == "menuitem":
+            pid = p.info.get("pid") or ax.frontmost_pid()
+            res = ax.find(step.label, ax.snapshot(pid, menubar_only=True, time_budget_s=0.15), step.role)
         if not res:
             return None
         sc, n = res[0]
         x, y = n.rect.center
         return Hit(x, y, "ax", sc, n.rect, n, detail=f"{n.role}:{n.label}")
 
-    def _ocr_locate(self, step: Step, p: Perception) -> Hit | None:
+    def _ocr_locate(self, step: Step, p: Perception, accurate: bool) -> Hit | None:
         if not step.label:
             return None
-        res = ocr.find(step.label, p.ocr_lines(), p.frame)
+        res = ocr.find(step.label, p.ocr_lines(accurate=accurate), p.frame)
         if not res:
             return None
         sc, r, text = res[0]
@@ -133,16 +143,20 @@ class Grounder:
         return Hit(pt[0], pt[1], "vlm", 0.7, detail=desc)
 
     def locate(self, step: Step, p: Perception) -> Hit | None:
-        """Race strategy:
-        1. AX + OCR start immediately (often already prefetched).
-        2. If neither returns a confident (>=0.85) hit within vlm_hedge_ms, fire the VLM too.
-        3. Return the best hit once the confident one arrives or all finish.
+        """Race AX + smart OCR in parallel (strictly min(AX, OCR)):
+        - Native apps: AX wins in ~5-15ms (and provides AXNode for AXPress).
+        - Web/Electron ASCII labels: Fast OCR wins in ~25-35ms (beats 130ms+ WebKit AX walks).
+        - CJK/non-ASCII labels: AX overlaps with Accurate OCR (~280ms) instead of running serially.
+        - Hedge local VLM if neither returns >= 0.85 within vlm_hedge_ms.
         """
         t0 = time.monotonic()
         futs: dict[Future, str] = {}
         if step.label:
-            futs[_pool.submit(self._ax_locate, step, p)] = "ax"
-            futs[_pool.submit(self._ocr_locate, step, p)] = "ocr"
+            if ax.is_trusted():
+                futs[_pool.submit(self._ax_locate, step, p)] = "ax"
+            need_acc = self.cfg.ocr_accurate or not step.label.isascii()
+            futs[_pool.submit(self._ocr_locate, step, p, need_acc)] = "ocr"
+
         vlm_started = False
         hits: list[Hit] = []
         pending = set(futs)
@@ -173,7 +187,7 @@ class Grounder:
                     hits.append(h)
             best = max(hits, key=lambda h: h.conf, default=None)
             if best and best.conf >= 0.85:
-                return best  # first confident answer wins; the rest are abandoned
+                return best
             if not vlm_started and (time.monotonic() >= hedge_deadline or not pending):
                 start_vlm()
         best = max(hits, key=lambda h: h.conf, default=None)

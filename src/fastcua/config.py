@@ -56,14 +56,14 @@ class Config:
 
     # --- perception ---
     ocr_languages: tuple[str, ...] = ("zh-Hans", "en-US")
-    ocr_accurate: bool = field(default_factory=lambda: _envb("OCR_ACCURATE", True))
+    ocr_accurate: bool = field(default_factory=lambda: _envb("OCR_ACCURATE", False))
     ax_max_nodes: int = 4000
-    ax_time_budget_s: float = 0.35
+    ax_time_budget_s: float = 0.25
 
     # --- stability / waiting ---
-    change_timeout_s: float = field(default_factory=lambda: _envf("CHANGE_TIMEOUT", 1.5))
-    settle_ms: float = field(default_factory=lambda: _envf("SETTLE_MS", 120))
-    poll_ms: float = 30
+    change_timeout_s: float = field(default_factory=lambda: _envf("CHANGE_TIMEOUT", 1.0))
+    settle_ms: float = field(default_factory=lambda: _envf("SETTLE_MS", 75))
+    poll_ms: float = 20
     diff_threshold: float = field(default_factory=lambda: _envf("DIFF_PIXELS", 2))  # changed thumbnail pixels
 
     # --- input ---
