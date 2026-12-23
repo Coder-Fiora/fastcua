@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "fastcua": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "/absolute/path/to/fastcua",
+        "fastcua",
+        "mcp"
+      ],
+      "env": {
+        "FASTCUA_AUTO_SCRIPT": "1",
+        "FASTCUA_ALLOW_SHELL": "0"
+      }
+    }
+  }
+}

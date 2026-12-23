@@ -1,0 +1,26 @@
+[
+  {
+    "pattern": "^(?:打开|open)\\s+github\\s+(?P<repo>[\\w.-]+/[\\w.-]+)$",
+    "kind": "shell",
+    "command": "open https://github.com/{repo}",
+    "category": "url",
+    "reason": "open GitHub repository directly in default browser",
+    "dangerous": false
+  },
+  {
+    "pattern": "^(?:锁屏|lock\\s+screen)$",
+    "kind": "applescript",
+    "command": "tell application \"System Events\" to keystroke \"q\" using {control down, command down}",
+    "category": "system",
+    "reason": "lock macOS screen via Ctrl+Cmd+Q",
+    "dangerous": false
+  },
+  {
+    "pattern": "^(?:提醒我|remind\\s+me)[：:\\s]+(?P<msg>.+)$",
+    "kind": "applescript",
+    "command": "display notification \"{msg}\" with title \"fastcua Reminder\"",
+    "category": "notify",
+    "reason": "show custom macOS reminder notification",
+    "dangerous": false
+  }
+]

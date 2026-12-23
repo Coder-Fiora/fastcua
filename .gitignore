@@ -1,4 +1,39 @@
+# Python & virtual environments
 .venv/
+venv/
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Native Objective-C build artifacts
+*.dylib
+*.o
+*.so
+*.dSYM/
+
+# Environment variables & local secrets
+.env
+.env.*
+!.env.example
+
+# Logs & local runtime artifacts
+*.log
+runs/
+
+# macOS & editors
+.DS_Store
+.AppleDouble
+.LSOverride
+.idea/
+.vscode/
+*.swp
+*.swo

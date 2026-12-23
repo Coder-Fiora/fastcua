@@ -1,6 +1,7 @@
 """Runtime configuration. Everything can be overridden via env vars (FASTCUA_*)."""
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,14 +13,30 @@ def _env(name: str, default: str | None = None) -> str | None:
 
 def _envf(name: str, default: float) -> float:
     v = _env(name)
-    return float(v) if v else default
+    if not v or not v.strip():
+        return default
+    try:
+        val = float(v)
+    except ValueError:
+        return default
+    return val if math.isfinite(val) else default
+
+
+def _envi(name: str, default: int) -> int:
+    v = _env(name)
+    if not v or not v.strip():
+        return default
+    try:
+        return int(v)
+    except ValueError:
+        return default
 
 
 def _envb(name: str, default: bool) -> bool:
     v = _env(name)
-    if v is None:
+    if v is None or not v.strip():
         return default
-    return v.lower() in ("1", "true", "yes", "on")
+    return v.strip().lower() in ("1", "true", "yes", "on")
 
 
 @dataclass
@@ -48,11 +65,20 @@ class Config:
         _env("GROUNDER_BASE_URL"), _env("GROUNDER_API_KEY", "none"), _env("GROUNDER_MODEL"), timeout=15.0,
     ))
     # "abs": pixel coords on the image sent (Qwen2.5-VL); "rel1000": 0..1000 normalized (UI-TARS, Qwen3-VL)
-    grounder_coord_mode: str = field(default_factory=lambda: _env("GROUNDER_COORD_MODE", "rel1000"))
+    grounder_coord_mode: str = field(default_factory=lambda: _env("GROUNDER_COORD_MODE", "auto"))
+    grounder_family: str = field(default_factory=lambda: _env("GROUNDER_FAMILY", "auto"))
     grounder_max_side: int = field(default_factory=lambda: int(_envf("GROUNDER_MAX_SIDE", 1280)))
     planner_max_side: int = field(default_factory=lambda: int(_envf("PLANNER_MAX_SIDE", 1280)))
     # Start the VLM only if AX/OCR have not produced a confident hit within this many ms (hedged request).
     vlm_hedge_ms: float = field(default_factory=lambda: _envf("VLM_HEDGE_MS", 120))
+    vlm_cjk_hedge_ms: float = field(default_factory=lambda: _envf("VLM_CJK_HEDGE_MS", 600))
+    vlm_zoom_crop: bool = field(default_factory=lambda: _envb("VLM_ZOOM_CROP", True))
+    lazy_screenshots: bool = field(default_factory=lambda: _envb("LAZY_SHOTS", True))
+    ax_lead_ms: float = field(default_factory=lambda: _envf("AX_LEAD_MS", 25))
+    use_native: bool = field(default_factory=lambda: not _envb("NO_NATIVE", False))
+    use_sck: bool = field(default_factory=lambda: _envb("USE_SCK", True))
+    planner_text_first: bool = field(default_factory=lambda: _envb("TEXT_FIRST", True))
+    daemon_perc_ttl_s: float = field(default_factory=lambda: _envf("PERC_TTL", 2.5))
 
     # --- perception ---
     ocr_languages: tuple[str, ...] = ("zh-Hans", "en-US")
@@ -79,8 +105,13 @@ class Config:
     confirm_dangerous: bool = field(default_factory=lambda: not _envb("YES_DANGEROUS", False))
 
     # --- agent loop ---
-    max_rounds: int = 25
-    max_step_retries: int = 1
+    planner_mode: str = field(default_factory=lambda: (_env("PLANNER_MODE", "auto") or "auto").strip().lower())
+    max_vision_turns: int = field(default_factory=lambda: max(1, _envi("MAX_VISION_TURNS", 2)))
+    auto_script: bool = field(default_factory=lambda: _envb("AUTO_SCRIPT", True))
+    allow_shell: bool = field(default_factory=lambda: _envb("ALLOW_SHELL", False))
+    mcp_inline_image: bool = field(default_factory=lambda: _envb("MCP_INLINE_IMAGE", True))
+    max_rounds: int = field(default_factory=lambda: _envi("MAX_ROUNDS", 25))
+    max_step_retries: int = field(default_factory=lambda: _envi("MAX_STEP_RETRIES", 1))
 
     home: Path = field(default_factory=lambda: Path(_env("HOME_DIR", str(Path.home() / ".fastcua"))))
     save_screenshots: bool = field(default_factory=lambda: _envb("SAVE_SHOTS", True))

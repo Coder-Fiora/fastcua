@@ -37,14 +37,71 @@ def _norm_box_to_screen(bb, frame: Frame) -> Rect:
     return frame.rect_to_screen(Rect(x, y, w, h))
 
 
-def recognize(frame: Frame, languages=("zh-Hans", "en-US"), accurate: bool = True) -> list[OCRLine]:
-    data = frame.encode_jpeg(90)
-    handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(NSData.dataWithBytes_length_(data, len(data)), None)
+def _frame_to_cgimage(frame: Frame):
+    """Build a Quartz CGImage directly from an RGB numpy array (skips JPEG encode + decode)."""
+    import cv2
+    import Quartz
+
+    img = frame.image
+    h, w = img.shape[:2]
+    if img.ndim == 3 and img.shape[2] == 3:
+        rgba = cv2.cvtColor(img, cv2.COLOR_RGB2RGBA)
+    elif img.ndim == 3 and img.shape[2] == 4:
+        rgba = img if img.flags["C_CONTIGUOUS"] else img.copy()
+    else:
+        rgba = cv2.cvtColor(img, cv2.COLOR_GRAY2RGBA)
+    raw = rgba.tobytes()
+    provider = Quartz.CGDataProviderCreateWithCFData(NSData.dataWithBytes_length_(raw, len(raw)))
+    cs = Quartz.CGColorSpaceCreateDeviceRGB()
+    return Quartz.CGImageCreate(
+        w, h, 8, 32, w * 4, cs,
+        Quartz.kCGBitmapByteOrderDefault | Quartz.kCGImageAlphaNoneSkipLast,
+        provider, None, False, Quartz.kCGRenderingIntentDefault,
+    )
+
+
+def recognize(
+    frame: Frame,
+    languages=("zh-Hans", "en-US"),
+    accurate: bool = True,
+    *,
+    roi: Rect | None = None,
+    min_text_height: float | None = None,
+) -> list[OCRLine]:
+    if roi is not None:
+        try:
+            frame = frame.crop_screen(roi)
+        except ValueError:
+            return []
+    elif frame.px_per_pt > 1.5 and max(frame.width, frame.height) > 1600:
+        frame = frame.resized(1600)
+    if frame.width <= 2 or frame.height <= 2:
+        return []
+    handler = None
+    try:
+        cg = _frame_to_cgimage(frame)
+        if cg is not None:
+            handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg, None)
+    except Exception:
+        handler = None
+    if handler is None:
+        data = frame.encode_jpeg(90)
+        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(
+            NSData.dataWithBytes_length_(data, len(data)), None
+        )
     req = Vision.VNRecognizeTextRequest.alloc().init()
     req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate if accurate
                              else Vision.VNRequestTextRecognitionLevelFast)
     req.setUsesLanguageCorrection_(False)
     req.setRecognitionLanguages_(list(languages))
+    mth = min_text_height
+    if mth is None and frame.height >= 400:
+        mth = max(0.005, 7.0 / frame.height)
+    if mth and mth > 0:
+        try:
+            req.setMinimumTextHeight_(float(mth))
+        except Exception:
+            pass
     ok, err = handler.performRequests_error_([req], None)
     if not ok:
         raise RuntimeError(f"Vision OCR failed: {err}")
@@ -62,7 +119,13 @@ def _norm(s: str) -> str:
     return "".join(s.lower().split())
 
 
-def find(label: str, lines: list[OCRLine], frame: Frame) -> list[tuple[float, Rect, str]]:
+def find(
+    label: str,
+    lines: list[OCRLine],
+    frame: Frame,
+    *,
+    near: tuple[float, float] | None = None,
+) -> list[tuple[float, Rect, str]]:
     """Return [(score, screen_rect, text)] best first. Uses sub-string boxes for precision."""
     q = _norm(label)
     if not q:
@@ -86,10 +149,19 @@ def find(label: str, lines: list[OCRLine], frame: Frame) -> list[tuple[float, Re
             res.append(((0.88 if boundary or cjk else 0.65) * cf, r, ln.text))
         elif q in t:
             res.append((0.6 * cf, ln.rect, ln.text))
-    res.sort(key=lambda x: -x[0])
+    if near is not None:
+        nx, ny = near
+        res.sort(key=lambda x: (-round(x[0], 1), (x[1].cx - nx) ** 2 + (x[1].cy - ny) ** 2))
+    else:
+        res.sort(key=lambda x: -x[0])
     return res
 
 
 def contains_text(lines: list[OCRLine], text: str) -> bool:
     q = _norm(text)
     return any(q in _norm(l.text) for l in lines) if q else False
+
+
+def summarize(lines: list[OCRLine], limit: int = 80) -> str:
+    """Compact coordinate-tagged OCR summary shared by CLI observe and L2 planner."""
+    return "\n".join(f"({ln.rect.cx:.0f},{ln.rect.cy:.0f}) {ln.text}" for ln in lines[:limit])

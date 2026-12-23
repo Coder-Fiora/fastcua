@@ -18,7 +18,7 @@ KEYCODES: dict[str, int] = {
     "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32,
     "[": 33, "i": 34, "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44,
     "n": 45, "m": 46, ".": 47, "`": 50,
-    "return": 36, "enter": 36, "tab": 48, "space": 49, "backspace": 51, "delete": 51, "escape": 53, "esc": 53,
+    "return": 36, "enter": 36, "tab": 48, "space": 49, "backspace": 51, "delete": 51, "del": 51, "escape": 53, "esc": 53,
     "forwarddelete": 117, "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
     "left": 123, "right": 124, "down": 125, "up": 126,
     "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101,
@@ -27,7 +27,7 @@ KEYCODES: dict[str, int] = {
 MODS: dict[str, tuple[int, int]] = {  # name -> (flag mask, keycode)
     "cmd": (Q.kCGEventFlagMaskCommand, 55), "command": (Q.kCGEventFlagMaskCommand, 55),
     "shift": (Q.kCGEventFlagMaskShift, 56),
-    "alt": (Q.kCGEventFlagMaskAlternate, 58), "option": (Q.kCGEventFlagMaskAlternate, 58),
+    "alt": (Q.kCGEventFlagMaskAlternate, 58), "opt": (Q.kCGEventFlagMaskAlternate, 58), "option": (Q.kCGEventFlagMaskAlternate, 58),
     "ctrl": (Q.kCGEventFlagMaskControl, 59), "control": (Q.kCGEventFlagMaskControl, 59),
     "fn": (Q.kCGEventFlagMaskSecondaryFn, 63),
 }
@@ -38,6 +38,10 @@ class Input:
         self.hold = click_hold_ms / 1000
         self.on_inject = on_inject or (lambda: None)
         self._src = Q.CGEventSourceCreate(Q.kCGEventSourceStateHIDSystemState)
+        self._pb_lock = threading.Lock()
+        self._pb_saved: list[dict] | None = None
+        self._pb_last_text: str | None = None
+        self._pb_timer: threading.Timer | None = None
 
     # ---------------- low level ----------------
     def _post(self, ev) -> None:
@@ -72,10 +76,31 @@ class Input:
                 time.sleep(self.hold)
 
     def scroll(self, x: float, y: float, dy: int = -5, dx: int = 0) -> None:
-        """dy < 0 scrolls content down (wheel toward user)."""
+        """dy < 0 scrolls content down (wheel toward user); dx < 0 scrolls content right."""
         self.move(x, y)
         ev = Q.CGEventCreateScrollWheelEvent(self._src, Q.kCGScrollEventUnitLine, 2, int(dy), int(dx))
         self._post(ev)
+
+    def drag(self, x1: float, y1: float, x2: float, y2: float, duration_ms: float = 180.0, steps: int = 12) -> None:
+        """Smooth mouse press-drag-release (for sliders, canvas, splitters, reordering)."""
+        n = max(2, int(steps))
+        step_sleep = max(0.002, (float(duration_ms) / 1000.0) / n)
+        self.move(x1, y1)
+        d = Q.CGEventCreateMouseEvent(self._src, Q.kCGEventLeftMouseDown, (x1, y1), Q.kCGMouseButtonLeft)
+        self._post(d)
+        time.sleep(max(0.01, self.hold))
+        for i in range(1, n):
+            t = i / n
+            xi = x1 + (x2 - x1) * t
+            yi = y1 + (y2 - y1) * t
+            m = Q.CGEventCreateMouseEvent(self._src, Q.kCGEventLeftMouseDragged, (xi, yi), Q.kCGMouseButtonLeft)
+            self._post(m)
+            time.sleep(step_sleep)
+        m_end = Q.CGEventCreateMouseEvent(self._src, Q.kCGEventLeftMouseDragged, (x2, y2), Q.kCGMouseButtonLeft)
+        self._post(m_end)
+        time.sleep(max(0.005, self.hold))
+        u = Q.CGEventCreateMouseEvent(self._src, Q.kCGEventLeftMouseUp, (x2, y2), Q.kCGMouseButtonLeft)
+        self._post(u)
 
     # ---------------- keyboard ----------------
     def _key(self, code: int, down: bool, flags: int = 0) -> None:
@@ -85,7 +110,9 @@ class Input:
 
     def hotkey(self, *keys: str) -> None:
         """hotkey('cmd','shift','s') / hotkey('return'). Modifiers applied as flags."""
-        keys = tuple(k.lower().strip() for k in keys if k)
+        keys = tuple(k.lower().strip() for k in keys if k and k.strip())
+        if not keys:
+            raise ValueError("hotkey requires at least one key")
         flags, mod_codes, main = 0, [], []
         for k in keys:
             if k in MODS:
@@ -116,24 +143,38 @@ class Input:
                 self._post(ev)
             time.sleep(0.001)
 
-    def paste_text(self, text: str, restore_after_s: float = 0.4) -> None:
-        """Clipboard paste with save/restore of the user's clipboard."""
+    def paste_text(self, text: str, restore_after_s: float = 0.45) -> None:
+        """Clipboard paste with serialized save/restore (safe under rapid back-to-back pastes)."""
         from AppKit import NSPasteboardItem
         pb = NSPasteboard.generalPasteboard()
-        saved = []
-        for item in pb.pasteboardItems() or []:
-            saved.append({str(t): item.dataForType_(t) for t in item.types()})
-        pb.clearContents()
-        pb.setString_forType_(text, NSPasteboardTypeString)
+        with self._pb_lock:
+            if self._pb_timer is not None:
+                self._pb_timer.cancel()
+                self._pb_timer = None
+            if self._pb_saved is None:
+                saved = []
+                for item in pb.pasteboardItems() or []:
+                    saved.append({str(t): item.dataForType_(t) for t in item.types()})
+                self._pb_saved = saved
+            self._pb_last_text = text
+            pb.clearContents()
+            pb.setString_forType_(text, NSPasteboardTypeString)
         self.hotkey("cmd", "v")
 
         def restore():
-            time.sleep(restore_after_s)  # target app reads the clipboard asynchronously
-            if pb.stringForType_(NSPasteboardTypeString) != text:
-                return  # changed meanwhile; don't clobber
+            with self._pb_lock:
+                saved_items = self._pb_saved
+                expected = self._pb_last_text
+                self._pb_saved = None
+                self._pb_last_text = None
+                self._pb_timer = None
+            if saved_items is None:
+                return
+            if pb.stringForType_(NSPasteboardTypeString) != expected:
+                return  # user or app changed clipboard meanwhile; don't clobber
             pb.clearContents()
             items = []
-            for d in saved:
+            for d in saved_items:
                 it = NSPasteboardItem.alloc().init()
                 for t, data in d.items():
                     if data is not None:
@@ -142,8 +183,12 @@ class Input:
             if items:
                 pb.writeObjects_(items)
 
-        threading.Thread(target=restore, daemon=True).start()
-        time.sleep(0.02)
+        with self._pb_lock:
+            t = threading.Timer(restore_after_s, restore)
+            t.daemon = True
+            self._pb_timer = t
+            t.start()
+        time.sleep(0.015)
 
     def type_text(self, text: str, paste_threshold: int = 24) -> str:
         if len(text) > paste_threshold or "\n" in text:

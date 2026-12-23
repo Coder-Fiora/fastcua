@@ -1,89 +1,141 @@
-# fastcua — 分层极速 Computer Use Agent（macOS 第一版）
+# fastcua — Model-Agnostic Tiered Computer Use Engine (macOS)
 
-目标：让大部分操作**不经过大模型**，在熟悉的流程上比人快，在陌生界面上和熟练用户差不多快。
+**English** | [简体中文](README_ZH.md) · [MIT License](LICENSE) · Python 3.12+ · macOS
+
+**fastcua** decouples desktop perception, grounding, execution, verification, and skill compilation from proprietary vendor Computer Use APIs. Plug in **any LLM** (local Ollama/vLLM, Qwen, DeepSeek, Claude, GPT, Gemini, etc.) to control macOS reliably—and faster than a human on familiar workflows.
 
 ```
-L0 技能回放   (~50-150ms 定位)  成功轨迹编译成多锚点技能：AX 签名 → OCR 文字 → 图像模板 + 相对位置校验
-L1 本地定位   (~20-400ms)       AX 树 / Vision OCR / 本地小 VLM 并行竞速，高置信结果先到先用
-L2 云端规划   (1-3s，只在需要时) 输出“语义步骤 + 预期结果”，一次批量给出多步，不输出坐标
+S0 Direct Scripting  (~10-80ms, 0 screenshots)  Deterministic macOS routing: URLs, volume, dark mode, clipboard, notifications, Finder, mdfind, media, Notes/Calendar/Mail
+L0 Skill Replay      (~50-150ms grounding)      Multi-anchor compiled trajectories: AX signature -> OCR text -> image template + relative-position check
+L1 Local Grounding   (~20-400ms)                Parallel AX tree / Vision OCR / local VLM race + Set-of-Marks (SoM) + AX snapping
+L2 Any LLM Planner   (Cloud or Local)           Standard Function Calling (auto JSON fallback) + sliding vision window + app scripting hints + loop self-recovery
 ```
 
-每一步都会执行：**安全检查 → 定位 → 执行（优先控件接口 > 快捷键 > 键鼠）→ 帧差分等待 → 验证预期结果**。
+Every step follows a deterministic loop: **Safety check -> Script route / Grounding -> Execute (script/AX API > shortcut > mouse/keyboard) -> Frame-diff settle -> Outcome verification**.
 
-## 安装
+## Installation & Permissions
 
 ```bash
-cd ~/fastcua
+cd fastcua
 uv sync
-uv run fastcua doctor --prompt     # 检查权限、显示器缩放，并测一遍感知各环节的耗时
+uv run fastcua doctor --prompt     # Check permissions, display scaling, and perception latency
 ```
 
-需要给**运行它的终端**（Terminal / iTerm / VS Code）授予以下两项权限，授权后重启该终端：
-- 系统设置 → 隐私与安全性 → **屏幕录制**
-- 系统设置 → 隐私与安全性 → **辅助功能**
-- （可选）**输入监控**：启用全局急停快捷键 `ctrl+alt+cmd+k`
+Grant the following macOS permissions to the **terminal running fastcua** (Terminal, iTerm2, or VS Code), then restart your terminal:
+- System Settings -> Privacy & Security -> **Screen Recording**
+- System Settings -> Privacy & Security -> **Accessibility**
+- *(Optional)* **Input Monitoring**: enables the global emergency kill hotkey `ctrl+alt+cmd+k`
+- *(Optional)* **Automation**: allows `osascript` to control System Events and scriptable apps
 
-## 配置模型（任意 OpenAI 兼容接口）
+## Three Model-Agnostic Integration Modes
+
+### 1. Multimodal MCP Server (Zero-Code Integration for Any MCP Host)
+
+`fastcua mcp` exposes `fastcua_observe`, `fastcua_act`, `fastcua_replay`, `fastcua_locate`, `fastcua_probe`, `fastcua_skills`, and `fastcua_run` over stdio. Screenshot tools return **inline MCP `image` blocks alongside AX/diff text and live app scripting hints**, so Claude Desktop, Cursor, Gemini CLI, OpenCode, or custom MCP hosts can see and operate the desktop immediately without setting `FASTCUA_PLANNER_MODEL` (see [`examples/mcp_claude_desktop.json`](examples/mcp_claude_desktop.json)):
+
+```json
+{
+  "mcpServers": {
+    "fastcua": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/fastcua", "fastcua", "mcp"]
+    }
+  }
+}
+```
+
+### 2. Model-Agnostic Python SDK (Plug Into Any Custom Agent Loop)
+
+See [`examples/openai_agent_loop.py`](examples/openai_agent_loop.py) for a complete runnable loop:
+
+```python
+from fastcua import ComputerUseToolkit
+
+kit = ComputerUseToolkit(allow_shell=False)
+
+# Export tool schemas for any provider:
+tools_openai    = kit.openai_tools()      # OpenAI / Ollama / vLLM / LM Studio / DeepSeek / Qwen
+tools_anthropic = kit.anthropic_tools()   # Claude
+tools_gemini    = kit.gemini_tools()      # Any Gemini model (no proprietary CUA API required)
+
+# Execute a tool call and convert directly to provider message blocks (with inline screenshots):
+res = kit.execute("fastcua_observe", {"som": True})
+messages.extend(res.to_openai_messages(tool_call_id="call_1"))
+```
+
+### 3. Standalone Autonomous CLI (`fastcua run` with Any OpenAI-Compatible Endpoint)
+
+The L2 planner defaults to standard **Function Calling** (automatically falling back to JSON mode if a local server does not support `tools`), with a **sliding vision window** (retaining only the latest 2 screenshot turns), **incremental AX diffs**, **automatic app scriptability probing (AppleScript / JXA / CDP)**, and **full-SoM escalation** on repeated failures:
 
 ```bash
-# L2 规划器（必填）：任何能看图、能输出 JSON 的强模型
-export FASTCUA_PLANNER_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-export FASTCUA_PLANNER_API_KEY=sk-...
-export FASTCUA_PLANNER_MODEL=qwen-vl-max          # 或 gpt-4.1 / gemini-2.5-flash（OpenAI 兼容端点）...
+# Any OpenAI-compatible API works (Ollama, vLLM, DashScope, DeepSeek, OpenRouter, etc.)
+export FASTCUA_PLANNER_BASE_URL=http://localhost:11434/v1
+export FASTCUA_PLANNER_API_KEY=ollama
+export FASTCUA_PLANNER_MODEL=qwen2.5vl:7b
 
-# L1 本地 VLM 定位器（可选，不配就只用 AX + OCR）
-export FASTCUA_GROUNDER_BASE_URL=http://localhost:11434/v1    # Ollama / vLLM / LM Studio
+# Optional planner & scripting controls
+export FASTCUA_PLANNER_MODE=auto          # auto (tools first, fallback to json) | tools | json
+export FASTCUA_MAX_VISION_TURNS=2         # Number of recent screenshot turns kept in context
+export FASTCUA_AUTO_SCRIPT=1              # Default on: S0 script routing + app AppleScript/JXA probing
+export FASTCUA_ALLOW_SHELL=0              # Set to 1 or pass --allow-shell to allow arbitrary shell commands
+
+# Optional L1 local VLM grounder (omitting it uses AX + Vision OCR + SoM only)
+export FASTCUA_GROUNDER_BASE_URL=http://localhost:11434/v1
 export FASTCUA_GROUNDER_MODEL=qwen2.5vl:3b
-export FASTCUA_GROUNDER_COORD_MODE=abs            # Qwen2.5-VL 用 abs（图像像素坐标）；UI-TARS / Qwen3-VL 用 rel1000
+export FASTCUA_GROUNDER_COORD_MODE=auto   # Auto-detects ui-tars / qwen2.5-vl / qwen3-vl / seeclick
 ```
 
-## 使用
+## Common CLI Commands
 
 ```bash
-# 调试 L1 定位：3 秒内切到目标窗口，看能不能找到“保存”、耗时多少、走的哪一路
-uv run fastcua locate "保存" --delay 3 --move
+# Inspect the active window (--som labels icon-only buttons, --som-all labels all controls, --diff shows changes)
+uv run fastcua observe --som
+uv run fastcua observe --som-all --diff
 
-# Agent 协同模式（无需配置 FASTCUA_PLANNER_MODEL，适合由 Antigravity / 外部调度器驱动）
-uv run fastcua observe
-uv run fastcua act '[{"action":"open_app","text":"Safari"},{"action":"hotkey","keys":["cmd","l"]},{"action":"type","text":"https://www.google.com"},{"action":"hotkey","keys":["return"]}]'
-uv run fastcua replay "打开 Safari 搜索 gpt" -p q=claude
+# Check whether a task can be routed directly to S0 or inspect an app's AppleScript/JXA/CDP support
+uv run fastcua probe "set volume to 30%"
+uv run fastcua probe --app Safari
 
-# 执行任务（第一次走 L2；成功后自动保存为 L0 技能；也可用 --steps 直接传入动作序列）
-uv run fastcua run "在备忘录里新建一条笔记，内容是 买牛奶" --delay 2
+# Debug L1 grounding
+uv run fastcua locate "Save" --delay 3 --move
 
-# 参数化：同一流程换参数也能命中 L0 技能
-uv run fastcua run "在 Safari 搜索 天气预报" -p q=天气预报
-uv run fastcua run "在 Safari 搜索 股票行情" -p q=股票行情   # 直接回放，不调用大模型
+# Run tasks autonomously (single-intent tasks hit S0; multi-step tasks run L2 and compile to L0 skills)
+uv run fastcua run "enable dark mode"
+uv run fastcua run "create a note in Notes saying Buy milk" --delay 2
+
+# Toggle auto-scripting or enable hybrid GUI + shell execution
+uv run fastcua run "organize Desktop screenshots into a screenshots folder" --allow-shell
+uv run fastcua run "enable dark mode" --no-auto-script
+
+# Parameterized skill replay (auto parameter extraction & fuzzy matching)
+uv run fastcua run "search weather in Safari" -p q=weather
+uv run fastcua run "search stock prices in Safari"
+
+# Direct Chromium CDP control (start Chrome/Edge/Arc/Brave with --remote-debugging-port=9222)
+uv run fastcua cdp tabs
+uv run fastcua cdp dom
+uv run fastcua cdp click --text "Sign in"
+
+# Generate a single-page HTML replay report & run built-in benchmarks
+uv run fastcua report
+uv run fastcua bench
 
 uv run fastcua skills list | clear | rm <key>
 ```
 
-每次运行的日志在 `~/.fastcua/runs/<时间戳>/`：`steps.jsonl` 记录每一步走的层级、定位来源和各环节耗时，另有截图。
+- **Custom S0 script rules**: Place regex-to-AppleScript/Shell mappings in `~/.fastcua/script_rules.json` for zero-screenshot, zero-token execution (see [`examples/custom_script_rules.json`](examples/custom_script_rules.json)).
+- **Run logs & replay**: Every run logs tier routing, grounding sources, and per-step timings to `~/.fastcua/runs/<timestamp>/steps.jsonl`; render an interactive timeline with `fastcua report`.
+- **Platform backends**: Backend abstractions live under `src/fastcua/backends/` (`MacOSBackend` + `WindowsBackend` PowerShell/Win32 adapter).
 
-## 安全刹车
-- 把鼠标甩到**屏幕左上角**：立即中止
-- `ctrl+alt+cmd+k`（需要“输入监控”权限）或 `Ctrl-C`：中止
-- 检测到**用户在动键鼠**：自动暂停，空闲 1.5 秒后继续
-- 删除、发送、支付、提交等**高危操作**会在终端里要求确认（`--yes-dangerous` 可关闭）
+## Safety Brakes & Guardrails
 
-## 已实现的提速设计
-| 设计 | 位置 |
-|---|---|
-| Frame 统一管理坐标映射（Retina、多屏负坐标、窗口裁剪、缩放） | `geometry.py` |
-| 只截取激活窗口；mss 每线程一个实例 | `capture.py` |
-| 用帧差分代替 sleep：统计变化像素数（小文字变化也能检测到）+ 遮罩 + 超时 | `stability.py` |
-| AX 树带节点数和时间预算、跳过屏幕外子树、Electron 无障碍开关、AXPress / AXValue 直接控制 | `ax.py` |
-| 原生 Vision OCR（走神经引擎、子串精确定位框、启动预热） | `ocr.py` |
-| AX / OCR / VLM 竞速，VLM 对冲请求（120ms 内没有高置信结果才启动） | `grounding.py` |
-| 感知结果按帧缓存；验证时的截图同时预取下一步要用的 AX / OCR | `grounding.Perception` |
-| CGEvent 直接注入：鼠标瞬移、Unicode 输入绕过输入法、长文本粘贴并恢复剪贴板 | `actions.py` |
-| 语义步骤协议 + 批量动作 + 预期结果验证；失败只在“画面没变化”时重试，避免重复触发 | `plan.py` / `agent.py` |
-| L0 多锚点技能、参数化、失败自动降级到 L2 | `skills.py` |
-| HTTP keep-alive、定位输出只有几个 token | `vlm.py` |
+See [`SECURITY.md`](SECURITY.md) for the full threat model and permission boundaries:
 
-## 第一版的已知限制 / 下一步
-- 只支持 macOS（Windows 版需要把 UIA + dxcam + SendInput 实现成同样的接口）
-- AX 树查询目前在 Python 线程里串行执行；超大的控件树建议后续改用 AXObserver 事件或原生扩展
-- 系统事件驱动的等待（AXObserver 通知）还没接入，目前全靠帧差分
-- 还没做本地 GUI 定位小模型的微调和蒸馏管线（日志里已有训练所需的数据：截图 + 目标描述 + 点击坐标）
-- macOS 新版本上 mss 底层用的 CGWindowListCreateImage 已被标记弃用，后续可改为 ScreenCaptureKit 流式采集
+- **Top-left corner fail-safe**: Fling the mouse cursor to the top-left corner of the screen to abort immediately.
+- **Emergency stop hotkeys**: Press `ctrl+alt+cmd+k` (requires Input Monitoring permission) or `Ctrl-C` in the terminal.
+- **Live user activity pause**: Automatically pauses whenever physical mouse or keyboard input is detected, resuming once idle.
+- **Dangerous action confirmation**: Destructive GUI actions (delete, send, pay, submit), dangerous AppleScript (emptying Trash, privilege escalation), risky CDP calls (reading cookies/storage, `javascript:` navigation), and dangerous shell commands (`rm -rf`, `sudo`, `curl | sh`) require explicit confirmation (override with `--yes-dangerous`). `do shell script` inside AppleScript is blocked by default unless `--allow-shell` is enabled.
+
+## License
+
+Released under the [MIT License](LICENSE).

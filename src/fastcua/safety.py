@@ -13,14 +13,50 @@ class Aborted(Exception):
 
 
 DANGEROUS = re.compile(
-    r"(删除|移除|清空|发送|支付|付款|购买|下单|提交|转账|确认付款|注销|格式化|卸载|"
-    r"delete|remove|erase|send|pay|purchase|buy|checkout|submit|transfer|uninstall|format|empty trash)",
+    r"(?:删除|移除|清空|发送|支付|付款|购买|下单|提交|转账|确认付款|注销|格式化|卸载|"
+    r"(?:拖[动到至]?|移[动到至]?|扔[到进]?|放入)废纸篓)|"
+    r"\b(?:delete|deleted|remove|removed|erase|destroy|send|sending|pay|paying|payment|"
+    r"purchase|buy|checkout|submit|transfer|uninstall|empty\s+trash|move\s+to\s+trash|"
+    r"factory\s+reset|reset\s+(?:(?:all|to)\s+)?factory(?:\s+settings)?|"
+    r"format\s+(?:disk|drive|partition|volume|usb|sd|card)|quick\s+format|erase\s+and\s+format|"
+    r"wipe\s+(?:disk|drive|data|all|device)|rm\s+-[a-z]*[rf][a-z]*)\b",
+    re.I,
+)
+_CALC_KEYPAD_SAFE = {"删除", "delete", "清除", "全部清除", "clear", "clear all"}
+DANGEROUS_SHELL = re.compile(
+    r"(?:\bsudo\b|\brm\s+-[a-z]*[rf][a-z]*\b|\bmkfs\b|\bdd\s+if=|\bshutdown\b|\breboot\b|"
+    r"\bdiskutil\s+(?:erase|apfs\s+delete|partition)|\b(?:curl|wget)\b[^|\n]*\|\s*(?:ba|z)?sh\b|"
+    r"\bchmod\s+-R\b|\bchown\s+-R\b|\bkillall\b|\blaunchctl\s+(?:unload|remove|bootout)\b|>\s*/dev/)",
+    re.I,
+)
+DANGEROUS_APPLESCRIPT = re.compile(
+    r"(?:\bempty\s+trash\b|\bdelete\b|\bshut\s+down\b|\brestart\b|\blog\s+out\b|"
+    r"\bwith\s+administrator\s+privileges\b|"
+    r"\bsend\s+(?:the\s+)?(?:message|outgoing|mail)\b|\berase\b|\bremove\b)",
     re.I,
 )
 
 
-def looks_dangerous(*texts: str | None) -> bool:
-    return any(t and DANGEROUS.search(t) for t in texts)
+def looks_dangerous(*texts: str | None, bundle: str = "") -> bool:
+    for t in texts:
+        if not t or not DANGEROUS.search(t):
+            continue
+        if bundle == "com.apple.calculator" and t.strip().lower() in _CALC_KEYPAD_SAFE:
+            continue
+        return True
+    return False
+
+
+def looks_dangerous_shell(cmd: str | None) -> bool:
+    if not cmd:
+        return False
+    return bool(DANGEROUS_SHELL.search(cmd) or DANGEROUS.search(cmd))
+
+
+def looks_dangerous_applescript(script: str | None) -> bool:
+    if not script:
+        return False
+    return bool(DANGEROUS_APPLESCRIPT.search(script) or DANGEROUS_SHELL.search(script))
 
 
 class Safety:
@@ -109,5 +145,6 @@ class Safety:
         try:
             ans = input(f"\n[safety] 高危操作需要确认: {description}\n继续执行? [y/N] ")
         except EOFError:
+            print(f"\n[safety] 非交互终端已拦截高危操作: {description}（确认无风险请加 --yes-dangerous）", flush=True)
             return False
         return ans.strip().lower() in ("y", "yes")

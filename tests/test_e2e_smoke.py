@@ -122,3 +122,123 @@ def test_steps_without_planner_and_cross_bundle_replay(tmp_path):
     a2.input.click = app2.click
     assert a2.run("保存当前文档 q=other", params={"q": "other"}, replay_only=True)
     assert app2.saved
+
+
+def test_planner_receives_ocr_som_and_replays_l0(monkeypatch, tmp_path):
+    import json, threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from fastcua.ax import AXNode
+
+    app = FakeApp()
+    reqs = []
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", 0))
+            reqs.append(json.loads(self.rfile.read(n)))
+            reply = json.dumps({
+                "thought": "click unlabeled icon then save",
+                "status": "done",
+                "steps": [
+                    {"action": "click", "som": 1, "expect": {"type": "none"}},
+                    {"action": "click", "label": "保存文件", "expect": {"type": "text_appears", "value": "已保存"}},
+                ],
+            })
+            body = json.dumps({"choices": [{"message": {"content": reply}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *a): pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cfg = Config()
+        cfg.home = tmp_path
+        cfg.save_screenshots = False
+        cfg.change_timeout_s = 0.3
+        cfg.settle_ms = 30
+        cfg.planner.base_url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+        cfg.planner.model = "gpt-test"
+
+        info = {"pid": 1, "app": "FakeEditor", "bundle": "com.example.fake", "window_title": "doc"}
+        ax_nodes = [AXNode(None, "AXButton", "", "", "", "", Rect(WIN.x + 20, WIN.y + 15, 24, 24), 1)]
+
+        monkeypatch.setattr(grounding_mod, "capture_active_window", lambda: (app.render(), dict(info)))
+        monkeypatch.setattr(agent_mod, "capture", app.screen)
+        monkeypatch.setattr(agent_mod, "monitors", lambda: [Rect(0, 0, 1680, 1050)])
+        monkeypatch.setattr(agent_mod, "virtual_screen", lambda: Rect(0, 0, 1680, 1050))
+        monkeypatch.setattr(grounding_mod.ax, "is_trusted", lambda prompt=False: True)
+        monkeypatch.setattr(agent_mod.ax, "is_trusted", lambda prompt=False: True)
+        monkeypatch.setattr(grounding_mod.ax, "snapshot", lambda *a, **kw: list(ax_nodes))
+        monkeypatch.setattr(agent_mod.ax, "snapshot", lambda *a, **kw: list(ax_nodes))
+
+        a = agent_mod.Agent(cfg, verbose=False)
+        a.safety.check = lambda: None
+        a.safety.start_hotkey = lambda *_: False
+        a.input.click = app.click
+        assert a.run("save file with som")
+        assert app.saved and len(reqs) == 1
+        prompt_txt = reqs[0]["messages"][-1]["content"][1]["text"]
+        assert "Numbered controls" in prompt_txt and "[#1] Button" in prompt_txt
+        assert "OCR text lines" in prompt_txt and "保存文件" in prompt_txt
+    finally:
+        srv.shutdown()
+
+
+def test_drag_move_triple_click_and_scroll_x_e2e(monkeypatch, tmp_path):
+    cfg = Config()
+    cfg.home = tmp_path
+    cfg.save_screenshots = False
+    cfg.change_timeout_s = 0.25
+    cfg.settle_ms = 25
+
+    state = {"hovered": False, "slider": 10, "tripled": False, "panned": False}
+    info = {"pid": 2, "app": "CanvasLab", "bundle": "com.example.canvas", "window_title": "Canvas"}
+
+    def render_app() -> Frame:
+        fnt = ImageFont.truetype(FONT, 24)
+        img = Image.new("RGB", (int(WIN.w), int(WIN.h)), "white")
+        d = ImageDraw.Draw(img)
+        if state["hovered"]:
+            d.text((40, 40), "已悬停", fill="black", font=fnt)
+        if state["tripled"]:
+            d.text((40, 120), "三击完成", fill="black", font=fnt)
+        d.text((40, 200), f"滑块={state['slider']}", fill="black", font=fnt)
+        if state["panned"]:
+            d.text((40, 280), "横向已滚动", fill="black", font=fnt)
+        return Frame(np.array(img), WIN.x, WIN.y, 1.0)
+
+    def render_screen(region=None):
+        f = render_app()
+        return f if region is None else f
+
+    monkeypatch.setattr(grounding_mod, "capture_active_window", lambda: (render_app(), dict(info)))
+    monkeypatch.setattr(agent_mod, "capture", render_screen)
+    monkeypatch.setattr(agent_mod, "monitors", lambda: [Rect(0, 0, 1680, 1050)])
+    monkeypatch.setattr(agent_mod, "virtual_screen", lambda: Rect(0, 0, 1680, 1050))
+    monkeypatch.setattr(agent_mod, "frontmost_window", lambda: (WIN, dict(info)))
+    monkeypatch.setattr(grounding_mod.ax, "is_trusted", lambda prompt=False: False)
+    monkeypatch.setattr(agent_mod.ax, "is_trusted", lambda prompt=False: False)
+
+    a = agent_mod.Agent(cfg, verbose=False)
+    a.safety.check = lambda: None
+    a.safety.start_hotkey = lambda *_: False
+    a.input.move = lambda x, y: state.__setitem__("hovered", True)
+    a.input.click = lambda x, y, btn="left", count=1: state.__setitem__("tripled", count == 3)
+    a.input.drag = lambda x1, y1, x2, y2, duration_ms=180.0: state.__setitem__("slider", 80 if x2 > x1 + 50 else 10)
+    a.input.scroll = lambda x, y, dy=-5, dx=0: state.__setitem__("panned", dx < 0 and dy == 0)
+
+    steps = [
+        Step.from_dict({"action": "move", "rel": [0.2, 0.2], "expect": {"type": "text_appears", "value": "已悬停"}}),
+        Step.from_dict({"action": "triple_click", "rel": [0.3, 0.4], "expect": {"type": "text_appears", "value": "三击完成"}}),
+        Step.from_dict({"action": "drag", "rel": [0.2, 0.6], "dx": 120, "dy": 0, "expect": {"type": "text_appears", "value": "滑块=80"}}),
+        Step.from_dict({"action": "scroll", "scroll_x": -5, "expect": {"type": "text_appears", "value": "横向已滚动"}}),
+    ]
+    assert a.run("complex interactions", steps=steps)
+    assert all(state.values())
+
+    state.update({"hovered": False, "slider": 10, "tripled": False, "panned": False})
+    assert a.run("complex interactions", replay_only=True)
+    assert all(state.values())

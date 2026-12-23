@@ -1,9 +1,37 @@
 [project]
 name = "fastcua"
 version = "0.1.0"
-description = "Fast tiered computer-use agent (L0 skills / L1 AX+OCR+VLM grounding / L2 planner)"
+description = "Model-agnostic tiered Computer Use engine for macOS (S0 scripting / L0 skill replay / L1 AX+OCR+VLM grounding / L2 planner + MCP & SDK)"
 readme = "README.md"
+license = { file = "LICENSE" }
+authors = [
+    { name = "Wang Bing" },
+]
 requires-python = ">=3.12"
+keywords = [
+    "computer-use",
+    "cua",
+    "macos",
+    "ai-agent",
+    "mcp",
+    "accessibility",
+    "gui-automation",
+    "vision",
+    "applescript",
+    "cdp",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: MacOS X",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 dependencies = [
     "httpx>=0.28.1",
     "mss>=10.2.0",

@@ -39,11 +39,13 @@ def pid_path(home: Path | None = None) -> Path:
 
 @contextlib.contextmanager
 def _temp_env(overrides: dict[str, str]):
-    if not overrides:
-        yield
-        return
-    saved = {k: os.environ.get(k) for k in overrides}
-    os.environ.update(overrides)
+    managed = ({k for k in os.environ if k.startswith(("FASTCUA_", "OPENAI_")) and k != "FASTCUA_HOME_DIR"} | set(overrides))
+    saved = {k: os.environ.get(k) for k in managed}
+    for k in managed:
+        if k in overrides:
+            os.environ[k] = overrides[k]
+        else:
+            os.environ.pop(k, None)
     try:
         yield
     finally:
@@ -52,6 +54,13 @@ def _temp_env(overrides: dict[str, str]):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = old
+
+
+def _safe_send(conn, obj: dict) -> None:
+    try:
+        conn.sendall((json.dumps(obj, ensure_ascii=False) + "\n").encode())
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
 
 
 def serve(home: Path | None = None) -> int:
@@ -71,7 +80,7 @@ def serve(home: Path | None = None) -> int:
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(str(sp))
     os.chmod(sp, 0o600)
-    srv.listen(8)
+    srv.listen(32)
     srv.settimeout(1.0)
     pp.write_text(json.dumps({"pid": os.getpid(), "mtime": boot_mtime}))
 
@@ -103,16 +112,25 @@ def serve(home: Path | None = None) -> int:
                     if not raw:
                         continue
                     req = json.loads(raw.decode())
+                    if not isinstance(req, dict):
+                        _safe_send(conn, {"code": 1, "out": "bad request: expected JSON object"})
+                        continue
                 except Exception as e:
-                    conn.sendall((json.dumps({"code": 1, "out": f"bad request: {e}"}) + "\n").encode())
+                    _safe_send(conn, {"code": 1, "out": f"bad request: {e}"})
                     continue
 
                 op = req.get("op", "cli")
                 if op == "ping":
-                    conn.sendall((json.dumps({"ok": True, "pid": os.getpid(), "mtime": boot_mtime}) + "\n").encode())
+                    _safe_send(conn, {"ok": True, "pid": os.getpid(), "mtime": boot_mtime})
                     continue
                 if op == "stop":
-                    conn.sendall((json.dumps({"ok": True}) + "\n").encode())
+                    _safe_send(conn, {"ok": True})
+                    stop_ev.set()
+                    continue
+
+                want_mtime = req.get("mtime")
+                if want_mtime is not None and abs(float(want_mtime) - boot_mtime) >= 1e-3:
+                    _safe_send(conn, {"stale": True})
                     stop_ev.set()
                     continue
 
@@ -128,18 +146,29 @@ def serve(home: Path | None = None) -> int:
                         with _temp_env(env):
                             cfg = Config()
                             agent.configure(cfg)
-                            agent.perc = None  # fresh window perception at start of each RPC call
+                            # Reuse fresh Perception across observe -> act/locate within TTL on same window
+                            cmd_name = next((a for a in argv if not a.startswith("-")), "")
+                            if cmd_name in ("act", "locate"):
+                                agent.try_reuse_perc(cfg.daemon_perc_ttl_s)
+                            else:
+                                agent.perc = None
                             agent.log = None   # never leak a closed RunLog across RPC calls
                             with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
                                 rc = cli.dispatch(argv, cfg, agent=agent)
                     except SystemExit as e:
                         rc = int(e.code) if isinstance(e.code, int) else (1 if e.code else 0)
                     except Exception as e:
+                        import traceback
                         buf.write(f"daemon error: {e}\n")
+                        traceback.print_exc(file=sys.stderr)
                         rc = 1
-                resp = json.dumps({"code": rc, "out": buf.getvalue()}, ensure_ascii=False) + "\n"
-                conn.sendall(resp.encode())
+                _safe_send(conn, {"code": rc, "out": buf.getvalue()})
     finally:
+        try:
+            from .capture import stop_sck
+            stop_sck()
+        except Exception:
+            pass
         srv.close()
         sp.unlink(missing_ok=True)
         pp.unlink(missing_ok=True)
