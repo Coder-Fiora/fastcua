@@ -2,6 +2,8 @@
 
 **English** | [简体中文](README_ZH.md) · [MIT License](LICENSE) · Python 3.12+ · macOS
 
+![fastcua tiered engine demo](docs/demo.gif)
+
 **fastcua** decouples desktop perception, grounding, execution, verification, and skill compilation from proprietary vendor Computer Use APIs. Plug in **any LLM** (local Ollama/vLLM, Qwen, DeepSeek, Claude, GPT, Gemini, etc.) to control macOS reliably—and faster than a human on familiar workflows.
 
 ```
@@ -135,6 +137,16 @@ See [`SECURITY.md`](SECURITY.md) for the full threat model and permission bounda
 - **Emergency stop hotkeys**: Press `ctrl+alt+cmd+k` (requires Input Monitoring permission) or `Ctrl-C` in the terminal.
 - **Live user activity pause**: Automatically pauses whenever physical mouse or keyboard input is detected, resuming once idle.
 - **Dangerous action confirmation**: Destructive GUI actions (delete, send, pay, submit), dangerous AppleScript (emptying Trash, privilege escalation), risky CDP calls (reading cookies/storage, `javascript:` navigation), and dangerous shell commands (`rm -rf`, `sudo`, `curl | sh`) require explicit confirmation (override with `--yes-dangerous`). `do shell script` inside AppleScript is blocked by default unless `--allow-shell` is enabled.
+
+## Related Projects
+
+| Project | Description |
+| --- | --- |
+| [fastcua](https://github.com/Coder-Fiora/fastcua) | Model-agnostic tiered macOS Computer Use engine (scripting / skill replay / AX+OCR+VLM / MCP & SDK) |
+| [mcp-gate](https://github.com/Coder-Fiora/mcp-gate) | Self-hosted MCP Security & Governance Gateway (RBAC, HITL approvals, policy dry-run, PII redaction, audit replay) |
+| [ppt-template-forge](https://github.com/Coder-Fiora/ppt-template-forge) | Native OOXML PowerPoint template library, slot-filling engine, auditor & MCP server |
+| [agent-trace-viewer](https://github.com/Coder-Fiora/agent-trace-viewer) | Zero-backend browser debugger for Agent traces, waterfalls, hit-point overlays & Trace Diff |
+| [agent-engineering-handbook](https://github.com/Coder-Fiora/agent-engineering-handbook) | 15-chapter AI Agent engineering handbook with 14 zero-API-key runnable Python demos |
 
 ## License
 

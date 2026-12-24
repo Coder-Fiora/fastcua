@@ -2,6 +2,8 @@
 
 [English](README.md) | **简体中文** · [MIT License](LICENSE) · Python 3.12+ · macOS
 
+![fastcua 三层调度演示](docs/demo.gif)
+
 一个不绑定特定大模型的 macOS 桌面自动化引擎（Computer Use）。你可以接任何支持对话或工具调用的模型——本地 Ollama/vLLM、Qwen、DeepSeek、Claude、GPT、Gemini 都行。常见操作走脚本或回放，不每次都截屏调大模型，速度更快也更省 Token。
 
 ```
@@ -136,6 +138,16 @@ uv run fastcua skills list | clear | rm <key>
 - `ctrl+alt+cmd+k`（需开“输入监控”）或 `Ctrl-C`：停止
 - 检测到你在动键鼠：自动暂停，等你停手再继续
 - 删除、发送、支付、提交，以及危险的 AppleScript / CDP / Shell 操作默认会弹窗或要求确认（传 `--yes-dangerous` 跳过）；没开 `--allow-shell` 时默认禁止 AppleScript 里的 `do shell script`
+
+## 相关项目
+
+| 项目 | 简介 |
+| --- | --- |
+| [fastcua](https://github.com/Coder-Fiora/fastcua) | macOS 桌面自动化引擎（脚本直达 / 技能回放 / 本地定位 / MCP & SDK） |
+| [mcp-gate](https://github.com/Coder-Fiora/mcp-gate) | 自托管 MCP 安全与治理网关（RBAC、人工审批、策略 Dry Run、脱敏、审计回放） |
+| [ppt-template-forge](https://github.com/Coder-Fiora/ppt-template-forge) | 原生 OOXML PPT 母版积木库、JSON 填坑引擎、质检器与 MCP Server |
+| [agent-trace-viewer](https://github.com/Coder-Fiora/agent-trace-viewer) | 零后端纯前端 Agent 轨迹调试器（瀑布图、定位准星、上下文与双 Trace Diff） |
+| [agent-engineering-handbook](https://github.com/Coder-Fiora/agent-engineering-handbook) | 15 章 AI Agent 工程实战手册与 14 个零密钥可运行 Python 示例 |
 
 ## 协议
 
