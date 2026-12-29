@@ -11,6 +11,7 @@ S0 Direct Scripting  (~10-80ms, 0 screenshots)  Deterministic macOS routing: URL
 L0 Skill Replay      (~50-150ms grounding)      Multi-anchor compiled trajectories: AX signature -> OCR text -> image template + relative-position check
 L1 Local Grounding   (~20-400ms)                Parallel AX tree / Vision OCR / local VLM race + Set-of-Marks (SoM) + AX snapping
 L2 Any LLM Planner   (Cloud or Local)           Standard Function Calling (auto JSON fallback) + sliding vision window + app scripting hints + loop self-recovery
+RT Pure-Vision Live  (~10-25ms client overhead) Zero-AX/OCR/settle streaming RIL loop (`fastcua live`) for Canvas, games, Aim Trainer & unfamiliar UI
 ```
 
 Every step follows a deterministic loop: **Safety check -> Script route / Grounding -> Execute (script/AX API > shortcut > mouse/keyboard) -> Frame-diff settle -> Outcome verification**.
@@ -105,6 +106,11 @@ uv run fastcua locate "Save" --delay 3 --move
 uv run fastcua run "enable dark mode"
 uv run fastcua run "create a note in Notes saying Buy milk" --delay 2
 
+# Pure-vision high-frequency RIL mode (Canvas, games, Aim Trainer, unfamiliar UI)
+uv run fastcua live "Click every blue target as soon as it appears" --delay 2 --max-turns 40
+uv run fastcua live "Play Aim Trainer" --region 200,150,900,650 --max-side 800 --quality 65
+uv run fastcua run "Draw a circle on the canvas" --realtime
+
 # Toggle auto-scripting or enable hybrid GUI + shell execution
 uv run fastcua run "organize Desktop screenshots into a screenshots folder" --allow-shell
 uv run fastcua run "enable dark mode" --no-auto-script
@@ -137,6 +143,13 @@ See [`SECURITY.md`](SECURITY.md) for the full threat model and permission bounda
 - **Emergency stop hotkeys**: Press `ctrl+alt+cmd+k` (requires Input Monitoring permission) or `Ctrl-C` in the terminal.
 - **Live user activity pause**: Automatically pauses whenever physical mouse or keyboard input is detected, resuming once idle.
 - **Dangerous action confirmation**: Destructive GUI actions (delete, send, pay, submit), dangerous AppleScript (emptying Trash, privilege escalation), risky CDP calls (reading cookies/storage, `javascript:` navigation), and dangerous shell commands (`rm -rf`, `sudo`, `curl | sh`) require explicit confirmation (override with `--yes-dangerous`). `do shell script` inside AppleScript is blocked by default unless `--allow-shell` is enabled.
+
+## Changelog
+
+### 2026-12-29 — Pure-Vision High-Frequency Realtime Mode (`fastcua live`)
+- **Compact RIL & Live Streaming (`src/fastcua/ril.py`, `src/fastcua/vlm.py`)**: Added Real-time Interaction Language (`«click!x,y»`, `«drag!...»`, `«type!"..."»`, `«key!...»`, `«scroll!...»`, `«noop!»`, `«done!»`) shrinking per-click output from ~50–80 JSON tokens to ~6–9 tokens, paired with persistent keep-alive SSE streaming (`vlm.chat_stream`) and live character-by-character typing (routing `\n`/`\t` to real Return/Tab keys).
+- **Zero-AX / Zero-OCR Realtime Engine (`src/fastcua/realtime.py`)**: Added `RealtimeEngine` (`fastcua live` / `fastcua run --realtime`) with 60 FPS ScreenCaptureKit capture, fast `INTER_LINEAR` downscaling, Ahead-of-Time (AOT) background low-res frame compaction (320px history), elapsed `dt=<ms>ms` behavior prompting, and consecutive empty-reply circuit breaker.
+- **HTML Report & Safety Integration (`src/fastcua/report.py`, `src/fastcua/cli.py`)**: Added `REALTIME-RIL` timeline cards with per-stage latency breakdown (`capture / encode / ttft / decode / act / total`) to `fastcua report`, daemon side-effect guard for `live`, and `--region` validation.
 
 ## Related Projects
 

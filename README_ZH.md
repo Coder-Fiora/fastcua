@@ -11,6 +11,7 @@ S0 脚本直达   (~10-80ms, 0截图)  打开 URL、调音量、切深色模式�
 L0 技能回放   (~50-150ms 定位)   跑通一次的操作会存下来，下次直接按 AX 签名 → OCR 文字 → 图像模板回放
 L1 本地定位   (~20-400ms)        AX 树、macOS Vision OCR、本地小 VLM 并行找目标，带编号标注（SoM）
 L2 模型规划   (本地或云端)       标准 Function Calling（不支持时自动退回 JSON），只保留最近几轮截图，卡住会自动重试
+RT 纯视觉实时 (~10-25ms 客户端开销) 零 AX/OCR/settle 的流式 RIL 闭环（fastcua live），面向 Canvas、游戏、Aim Trainer 与陌生界面
 ```
 
 每次操作都会按这个顺序走：**安全检查 → 能用脚本就用脚本，否则定位控件 → 执行（优先接口/快捷键，其次键鼠）→ 等画面稳定 → 校验结果**。
@@ -105,6 +106,11 @@ uv run fastcua locate "保存" --delay 3 --move
 uv run fastcua run "开启深色模式"
 uv run fastcua run "在备忘录里新建一条笔记，内容是 买牛奶" --delay 2
 
+# 纯视觉高频实时模式（面向 Canvas / 游戏 / Aim Trainer / 陌生界面）
+uv run fastcua live "看到蓝色目标立刻点击" --delay 2 --max-turns 40
+uv run fastcua live "Play Aim Trainer" --region 200,150,900,650 --max-side 800 --quality 65
+uv run fastcua run "在画布上画一个圆" --realtime
+
 # 允许混用 Shell，或者关掉自动脚本
 uv run fastcua run "整理桌面上的截屏到 screenshots 文件夹" --allow-shell
 uv run fastcua run "开启深色模式" --no-auto-script
@@ -138,6 +144,13 @@ uv run fastcua skills list | clear | rm <key>
 - `ctrl+alt+cmd+k`（需开“输入监控”）或 `Ctrl-C`：停止
 - 检测到你在动键鼠：自动暂停，等你停手再继续
 - 删除、发送、支付、提交，以及危险的 AppleScript / CDP / Shell 操作默认会弹窗或要求确认（传 `--yes-dangerous` 跳过）；没开 `--allow-shell` 时默认禁止 AppleScript 里的 `do shell script`
+
+## 更新日志
+
+### 2026-12-29 — 纯视觉高频实时交互模式（`fastcua live`）
+- **极简 RIL 协议与流式执行（`ril.py`、`vlm.py`）**：新增紧凑交互语言 RIL（`«click!x,y»`、`«drag!...»`、`«type!"..."»`、`«key!...»`、`«scroll!...»`、`«noop!»`、`«done!»`），单次点击输出从 ~50–80 token 压缩至 ~6–9 token；新增 SSE 长连接流式推理 `vlm.chat_stream()`，支持边生成边打字（自动将 `\n`/`\t` 路由为真实回车/Tab 按键）。
+- **零 AX / 零 OCR 实时引擎（`realtime.py`）**：新增 `RealtimeEngine`（`fastcua live` / `fastcua run --realtime`），采用 60 FPS ScreenCaptureKit 采图、`INTER_LINEAR` 快速缩放、后台线程池 AOT 低清历史帧预压缩（320px）、带 `dt=<ms>ms` 间隔提示的 Behavior Prompting 以及连续空回复熔断保护。
+- **回放报告与安全补齐（`report.py`、`cli.py`）**：`fastcua report` 新增 `REALTIME-RIL` 卡片与全链路分段耗时展示（`capture / encode / ttft / decode / act / total`）；补齐 `live` 命令的 daemon 防重复执行守卫与 `--region` 宽高校验。
 
 ## 相关项目
 
