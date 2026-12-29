@@ -56,6 +56,7 @@ def generate_report(run_dir: Path, out_path: Path | None = None) -> Path:
     result_ev: dict[str, Any] = {}
     plans: list[dict[str, Any]] = []
     steps: list[dict[str, Any]] = []
+    rt_turns: list[dict[str, Any]] = []
     for ev in events:
         et = ev.get("event")
         if et == "start":
@@ -66,6 +67,8 @@ def generate_report(run_dir: Path, out_path: Path | None = None) -> Path:
             plans.append(ev)
         elif et == "step":
             steps.append(ev)
+        elif et == "realtime_turn":
+            rt_turns.append(ev)
 
     ok_overall = bool(result_ev.get("success", False))
     total_s = float(result_ev.get("seconds") or 0.0)
@@ -135,6 +138,40 @@ def generate_report(run_dir: Path, out_path: Path | None = None) -> Path:
                 f'{shot_html}'
                 f'</div>'
             )
+        elif et == "realtime_turn":
+            turn_num = ev.get("turn", "?")
+            acts = ev.get("actions") or []
+            acts_str = " ".join(str(a) for a in acts) or "«noop!»"
+            has_err = any("!ERR(" in str(a) for a in acts)
+            changed = bool(ev.get("changed", True))
+            timings = ev.get("timings") or {}
+            timing_str = " | ".join(
+                f"{k[:-3]}: {float(v):.0f}ms"
+                for k, v in timings.items()
+                if k.endswith("_ms")
+            )
+            raw_txt = html.escape(str(ev.get("raw") or ""))[:180]
+            shot_html = ""
+            shot_name = ev.get("shot")
+            if shot_name:
+                uri = _embed_image_data_uri(run_dir / str(shot_name))
+                if uri:
+                    shot_html = f'<div class="shot-wrap"><img src="{uri}" alt="realtime turn {turn_num}" loading="lazy"/></div>'
+            status_cls = "fail" if has_err else "ok"
+            cards_html.append(
+                f'<div class="card step-card {status_cls}">'
+                f'<div class="meta">'
+                f'<span class="step-num">#{turn_num}</span>'
+                f'<span class="badge" style="background:#0284c7">REALTIME-RIL</span>'
+                f'<span class="pill {status_cls}">{"ERR" if has_err else "OK"}</span>'
+                f'<span class="method">changed={"yes" if changed else "no"}</span>'
+                f'<span class="ms">{html.escape(timing_str)}</span>'
+                f'</div>'
+                f'<div class="desc">{html.escape(acts_str)}</div>'
+                f'<div class="sub">raw: {raw_txt or "(empty)"}</div>'
+                f'{shot_html}'
+                f'</div>'
+            )
 
     doc = f"""<!doctype html>
 <html lang="zh-CN">
@@ -177,6 +214,7 @@ def generate_report(run_dir: Path, out_path: Path | None = None) -> Path:
       <span>Duration: <strong>{total_s:.2f}s</strong></span>
       <span>Steps: <strong>{passed_steps}/{len(steps)}</strong></span>
       <span>L2 Rounds: <strong>{len(plans)}</strong></span>
+      {f'<span>Realtime Turns: <strong>{len(rt_turns)}</strong></span>' if rt_turns else ''}
       <span>Log: <strong>{html.escape(str(run_dir))}</strong></span>
     </div>
   </div>

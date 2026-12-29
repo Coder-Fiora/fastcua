@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import json
 import re
 import threading
+from typing import Iterator
 
 import httpx
 
@@ -109,6 +110,62 @@ def chat(ep: ModelEndpoint, messages: list[dict], *, max_tokens: int = 1024, tem
         raise RuntimeError(f"VLM response missing choices: {str(data)[:200]}")
     msg = choices[0].get("message") or {}
     return _extract_content(msg)
+
+
+def chat_stream(
+    ep: ModelEndpoint,
+    messages: list[dict],
+    *,
+    max_tokens: int = 128,
+    temperature: float = 0.0,
+    extra: dict | None = None,
+) -> Iterator[str]:
+    """Stream text deltas from an OpenAI-compatible /chat/completions endpoint over keep-alive HTTP.
+
+    Falls back gracefully if the server returns a non-streaming JSON body.
+    """
+    body: dict = {
+        "model": ep.model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": True,
+    }
+    if extra:
+        body.update(extra)
+    with _client(ep).stream("POST", "/chat/completions", json=body) as r:
+        r.raise_for_status()
+        ctype = (r.headers.get("content-type") or "").lower()
+        if "text/event-stream" not in ctype and "application/json" in ctype:
+            data = json.loads(r.read().decode("utf-8", errors="replace"))
+            choices = (data.get("choices") or []) if isinstance(data, dict) else []
+            if choices and isinstance(choices[0], dict):
+                txt = _extract_content(choices[0].get("message") or {})
+                if txt:
+                    yield txt
+            return
+        for raw_line in r.iter_lines():
+            if not raw_line:
+                continue
+            line = raw_line.strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
+                break
+            try:
+                chunk = json.loads(payload)
+            except Exception:
+                continue
+            choices = (chunk.get("choices") or []) if isinstance(chunk, dict) else []
+            if not choices or not isinstance(choices[0], dict):
+                continue
+            delta = choices[0].get("delta") or choices[0].get("message") or {}
+            content = delta.get("content")
+            if isinstance(content, list):
+                content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+            if content:
+                yield str(content)
 
 
 def chat_tools(

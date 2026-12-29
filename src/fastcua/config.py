@@ -113,6 +113,19 @@ class Config:
     max_rounds: int = field(default_factory=lambda: _envi("MAX_ROUNDS", 25))
     max_step_retries: int = field(default_factory=lambda: _envi("MAX_STEP_RETRIES", 1))
 
+    # --- pure-vision high-frequency realtime loop (Canvas / games / Aim Trainer / unfamiliar UI) ---
+    realtime_max_side: int = field(default_factory=lambda: int(_envf("REALTIME_MAX_SIDE", 1024)))
+    realtime_jpeg_quality: int = field(default_factory=lambda: max(30, min(95, _envi("REALTIME_JPEG_QUALITY", 72))))
+    realtime_history_side: int = field(default_factory=lambda: int(_envf("REALTIME_HISTORY_SIDE", 320)))
+    realtime_vision_turns: int = field(default_factory=lambda: max(1, _envi("REALTIME_VISION_TURNS", 2)))
+    realtime_history_turns: int = field(default_factory=lambda: max(0, _envi("REALTIME_HISTORY_TURNS", 2)))
+    realtime_coord_mode: str = field(default_factory=lambda: (_env("REALTIME_COORD_MODE", "rel1000") or "rel1000").strip().lower())
+    realtime_click_hold_ms: float = field(default_factory=lambda: _envf("REALTIME_CLICK_HOLD_MS", 6.0))
+    realtime_max_turns: int = field(default_factory=lambda: max(1, _envi("REALTIME_MAX_TURNS", 60)))
+    realtime_max_tokens: int = field(default_factory=lambda: max(16, _envi("REALTIME_MAX_TOKENS", 96)))
+    realtime_wait_change_ms: float = field(default_factory=lambda: max(0.0, _envf("REALTIME_WAIT_CHANGE_MS", 0.0)))
+    realtime_min_interval_ms: float = field(default_factory=lambda: max(0.0, _envf("REALTIME_MIN_INTERVAL_MS", 0.0)))
+
     home: Path = field(default_factory=lambda: Path(_env("HOME_DIR", str(Path.home() / ".fastcua"))))
     save_screenshots: bool = field(default_factory=lambda: _envb("SAVE_SHOTS", True))
 

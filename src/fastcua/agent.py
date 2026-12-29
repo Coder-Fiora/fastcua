@@ -858,8 +858,27 @@ class Agent:
                           "timings": t, "shot": self.log.shot(shot_frame, r.step.action)})
 
     # ------------------------------------------------------------------ task loop
+    def run_realtime(
+        self,
+        task: str,
+        *,
+        region: Rect | None = None,
+        full: bool = False,
+        max_turns: int | None = None,
+        wait_change_ms: float | None = None,
+    ) -> bool:
+        """Pure-vision high-frequency RIL loop (zero AX/OCR/settle) for Canvas, games, Aim Trainer, and unfamiliar UI."""
+        from .realtime import RealtimeEngine
+        eng = RealtimeEngine(self.cfg, inp=self.input, safety=self.safety, verbose=self.verbose)
+        res = eng.run(task, region=region, full=full, max_turns=max_turns, wait_change_ms=wait_change_ms)
+        self.last_summary = res.summary
+        return res.ok
+
     def run(self, task: str, params: dict[str, str] | None = None, use_skills: bool = True,
-            steps: list[Step] | None = None, replay_only: bool = False) -> bool:
+            steps: list[Step] | None = None, replay_only: bool = False,
+            realtime: bool = False) -> bool:
+        if realtime:
+            return self.run_realtime(task)
         params = params or {}
         self.log = RunLog(self.cfg.runs_dir, task, self.cfg.save_screenshots)
         hk = self.safety.start_hotkey()

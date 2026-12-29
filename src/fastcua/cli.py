@@ -501,7 +501,45 @@ def cmd_run(args, cfg, agent=None) -> int:
         time.sleep(args.delay)
     a = agent or Agent(cfg)
     a.configure(cfg)
-    return 0 if a.run(args.task, params, use_skills=not args.no_skills, steps=steps) else 1
+    return 0 if a.run(args.task, params, use_skills=not args.no_skills, steps=steps, realtime=getattr(args, "realtime", False)) else 1
+
+
+def cmd_live(args, cfg, agent=None) -> int:
+    from .geometry import Rect
+    if args.yes_dangerous:
+        cfg.confirm_dangerous = False
+    if args.max_side is not None:
+        cfg.realtime_max_side = args.max_side
+    if args.quality is not None:
+        cfg.realtime_jpeg_quality = max(30, min(95, args.quality))
+    if args.coord_mode:
+        cfg.realtime_coord_mode = args.coord_mode
+    if args.max_tokens is not None:
+        cfg.realtime_max_tokens = args.max_tokens
+    region = None
+    if args.region:
+        try:
+            parts = [float(p.strip()) for p in args.region.split(",")]
+            if len(parts) != 4 or parts[2] <= 0 or parts[3] <= 0:
+                raise ValueError("expected x,y,w,h with w>0, h>0")
+            region = Rect(parts[0], parts[1], parts[2], parts[3])
+        except Exception as e:
+            print(f"■ invalid --region {args.region!r}: {e}")
+            return 1
+    from .agent import Agent
+    if args.delay:
+        print(f"starting realtime mode in {args.delay}s — focus the target window ...")
+        time.sleep(args.delay)
+    a = agent or Agent(cfg)
+    a.configure(cfg)
+    ok = a.run_realtime(
+        args.task,
+        region=region,
+        full=args.full,
+        max_turns=args.max_turns,
+        wait_change_ms=args.wait_change_ms,
+    )
+    return 0 if ok else 1
 
 
 def cmd_replay(args, cfg, agent=None) -> int:
@@ -722,7 +760,21 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--allow-shell", action="store_true", help="enable hybrid shell steps in planner")
     r.add_argument("--no-auto-script", action="store_true", help="disable macOS automatic script routing & AppleScript hints")
     r.add_argument("--planner-mode", choices=["auto", "tools", "json"], help="L2 planner protocol (default: auto)")
+    r.add_argument("--realtime", action="store_true", help="use pure-vision streaming RIL loop (zero AX/OCR/settle)")
     r.add_argument("--yes-dangerous", action="store_true")
+
+    lv = sub.add_parser("live", help="pure-vision high-frequency RIL mode (Canvas, games, Aim Trainer, unfamiliar UI)")
+    lv.add_argument("task")
+    lv.add_argument("--max-turns", type=int, default=None, help="maximum interaction turns (default: 60)")
+    lv.add_argument("--max-side", type=int, default=None, help="max image side in pixels (default: 1024)")
+    lv.add_argument("--quality", type=int, default=None, help="JPEG quality 30-95 (default: 72)")
+    lv.add_argument("--max-tokens", type=int, default=None, help="max output tokens per turn (default: 96)")
+    lv.add_argument("--coord-mode", choices=["rel1000", "abs", "rel1"], help="RIL coordinate system (default: rel1000)")
+    lv.add_argument("--region", help="capture fixed screen region x,y,w,h in points")
+    lv.add_argument("--full", action="store_true", help="capture whole virtual screen instead of active window")
+    lv.add_argument("--wait-change-ms", type=float, default=None, help="optional post-action change wait cap in ms (default: 0)")
+    lv.add_argument("--delay", type=float, default=0)
+    lv.add_argument("--yes-dangerous", action="store_true")
 
     pr = sub.add_parser("probe", help="check macOS script auto-routing for a task or app scriptability")
     pr.add_argument("task", nargs="?", help="optional natural-language task to test deterministic script routing")
@@ -780,13 +832,13 @@ def dispatch(argv=None, cfg=None, agent=None) -> int:
     cfg = cfg or Config()
     return {
         "doctor": cmd_doctor, "observe": cmd_observe, "act": cmd_act,
-        "locate": cmd_locate, "run": cmd_run, "probe": cmd_probe,
+        "locate": cmd_locate, "run": cmd_run, "live": cmd_live, "probe": cmd_probe,
         "cdp": cmd_cdp, "report": cmd_report, "bench": cmd_bench,
         "replay": cmd_replay, "skills": cmd_skills,
     }[args.cmd](args, cfg, agent)
 
 
-_DAEMON_CMDS = {"observe", "act", "locate", "run", "replay"}
+_DAEMON_CMDS = {"observe", "act", "locate", "run", "live", "replay"}
 
 
 def main(argv=None) -> int:
@@ -827,7 +879,7 @@ def main(argv=None) -> int:
                         continue
                 break  # daemon never accepted connection -> safe local fallback
             except Exception as e:
-                if args.cmd in ("act", "run", "replay"):
+                if args.cmd in ("act", "run", "live", "replay"):
                     print(f"■ daemon RPC failed ({e}); refusing to re-execute side-effecting command '{args.cmd}'")
                     return 1
                 break  # read-only observe/locate can fall back locally
