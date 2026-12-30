@@ -2,9 +2,11 @@
 
 **English** | [简体中文](README_ZH.md) · [MIT License](LICENSE) · Python 3.12+ · macOS
 
-![fastcua tiered engine demo](docs/demo.gif)
+**fastcua** lets AI agents work in a specific macOS window, browser tab or virtual machine. Watch the live preview, take over to make an edit, then resume the same session. Connect a local or hosted model through MCP, the Python SDK or the CLI.
 
-**fastcua** decouples desktop perception, grounding, execution, verification, and skill compilation from proprietary vendor Computer Use APIs. Plug in **any LLM** (local Ollama/vLLM, Qwen, DeepSeek, Claude, GPT, Gemini, etc.) to control macOS reliably—and faster than a human on familiar workflows.
+[![fastcua 2.0 animation showing window selection, manual takeover and resume in Calculator](docs/demo.gif)](https://github.com/Coder-Fiora/fastcua/releases/download/v2.0.0/fastcua-2.0.mp4)
+
+[Download the 10-second animation (MP4 · 1080p)](https://github.com/Coder-Fiora/fastcua/releases/download/v2.0.0/fastcua-2.0.mp4) · [What's new in 2.0](#changelog)
 
 ```
 S0 Direct Scripting  (~10-80ms, 0 screenshots)  Deterministic macOS routing: URLs, volume, dark mode, clipboard, notifications, Finder, mdfind, media, Notes/Calendar/Mail

@@ -2,9 +2,11 @@
 
 [English](README.md) | **简体中文** · [MIT License](LICENSE) · Python 3.12+ · macOS
 
-![fastcua 三层调度演示](docs/demo.gif)
+**fastcua** 让 AI 智能体在 macOS 上操作指定窗口、浏览器标签页或虚拟机。你可以在预览小窗里查看进度，随时接管，修改后再让智能体继续。通过 MCP、Python SDK 或命令行接入本地或云端模型。
 
-一个不绑定特定大模型的 macOS 桌面自动化引擎（Computer Use）。你可以接任何支持对话或工具调用的模型——本地 Ollama/vLLM、Qwen、DeepSeek、Claude、GPT、Gemini 都行。常见操作走脚本或回放，不每次都截屏调大模型，速度更快也更省 Token。
+[![fastcua 2.0 动画演示，选定计算器窗口、手动接管并恢复自动操作](docs/demo.gif)](https://github.com/Coder-Fiora/fastcua/releases/download/v2.0.0/fastcua-2.0.mp4)
+
+[下载 10 秒演示动画（MP4 · 1080p）](https://github.com/Coder-Fiora/fastcua/releases/download/v2.0.0/fastcua-2.0.mp4) · [查看 2.0 更新日志](#更新日志)
 
 ```
 S0 脚本直达   (~10-80ms, 0截图)  打开 URL、调音量、切深色模式、剪贴板、通知、Finder、mdfind、媒体控制等
