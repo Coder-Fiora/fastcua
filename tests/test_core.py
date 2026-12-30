@@ -450,7 +450,15 @@ def test_cjk_hedge_does_not_preempt_ocr_and_runlog_flushes(monkeypatch, tmp_path
     monkeypatch.setattr(grounding_mod.ax, "is_trusted", lambda prompt=False: False)
     monkeypatch.setattr(grounding_mod.vlm, "ground_with_zoom", lambda *a, **kw: (vlm_called.__setitem__("n", vlm_called["n"] + 1) or None))
 
-    hit = Grounder(cfg).locate(Step.from_dict({"action": "click", "label": "保存文件", "target": "save"}), Perception(cfg, frame=f, info={}))
+    # Run real Vision OCR, but keep its cold start out of the hedge decision.
+    # Check the selected deadline even when the cached result arrives immediately.
+    from unittest.mock import patch
+
+    perception = Perception(cfg, frame=f, info={})
+    perception.ocr_future(accurate=True).result(timeout=15)
+    with patch.object(grounding_mod, "wait", wraps=grounding_mod.wait) as waits:
+        hit = Grounder(cfg).locate(Step("click", label="保存文件", target="save"), perception)
+    assert cfg.vlm_hedge_ms / 1000 < waits.call_args_list[0].kwargs["timeout"] <= cfg.vlm_cjk_hedge_ms / 1000
     assert hit is not None and hit.source == "ocr" and vlm_called["n"] == 0
 
     rl = RunLog(tmp_path, "shot flush", save_shots=True)
@@ -748,7 +756,8 @@ def test_wave2_safety_skills_telemetry_agent_cli_regressions(monkeypatch, tmp_pa
 
 
 def test_wave3_daemon_pool_actions_skills_regressions(monkeypatch, tmp_path):
-    import os, time
+    import os
+    import threading
     import fastcua.agent as agent_mod
     import fastcua.daemon as daemon_mod
     import fastcua.grounding as grounding_mod
@@ -783,17 +792,31 @@ def test_wave3_daemon_pool_actions_skills_regressions(monkeypatch, tmp_path):
     # 3. Grounder: slow VLM pool does not starve fast OCR pool
     monkeypatch.setattr(grounding_mod.ax, "is_trusted", lambda prompt=False: False)
     f = mkframe(400, 300, ox=0, oy=0, s=1.0, val=255)
-    futs = [grounding_mod._vlm_pool.submit(time.sleep, 0.35) for _ in range(6)]
+    # Keep the VLM workers occupied until OCR returns. Test independence
+    # directly instead of comparing two short wall-clock durations on CI.
+    release = threading.Event()
+    workers = grounding_mod._vlm_pool._max_workers
+    ready = threading.Barrier(workers + 1, timeout=10)
+
+    def hold_worker():
+        ready.wait()
+        return release.wait(timeout=10)
+
+    futs = [grounding_mod._vlm_pool.submit(hold_worker) for _ in range(workers)]
     try:
-        cfg = Config(); cfg.grounder.model = ""
-        t0 = time.monotonic()
+        ready.wait()
+        cfg = Config()
+        cfg.grounder.model = ""
+        cfg.ocr_accurate = False  # override FASTCUA_OCR_ACCURATE from step 1
         p = Perception(cfg, frame=f, info={})
-        p._ocr_fast = _ImmediateFuture([])
-        Grounder(cfg).locate(Step("click", label="Save"), p)
-        assert (time.monotonic() - t0) < 0.2
+        p._ocr_fast = _ImmediateFuture([grounding_mod.ocr.OCRLine("Save", Rect(0, 0, 80, 20), 1.0)])
+        hit = Grounder(cfg).locate(Step("click", label="Save"), p)
+        assert hit is not None and hit.source == "ocr"
+        assert all(not fut.done() for fut in futs)
     finally:
+        release.set()
         for fut in futs:
-            fut.result()
+            fut.result(timeout=10)
 
     # 4. Skills single-pass normalization & fill + drag to_label/to_target templatization
     assert normalize_task("open ab and a", {"p1": "a", "p2": "ab"}) == "open {p2} and {p1}"
