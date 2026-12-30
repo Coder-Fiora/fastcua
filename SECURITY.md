@@ -21,6 +21,12 @@
 4. **Shell Execution Disabled by Default**: Arbitrary shell commands require explicitly setting `FASTCUA_ALLOW_SHELL=1` or passing `--allow-shell`. Inside AppleScript, `do shell script` is also blocked unless `--allow-shell` is enabled.
 5. **Dangerous Action Gates**: Destructive GUI actions (delete, send, pay, submit), privileged or destructive AppleScript (e.g., emptying Trash, administrator privileges), sensitive CDP operations (reading cookies/storage, `javascript:` URLs), and hazardous shell patterns (`rm -rf`, `sudo`, `curl | sh`, etc.) trigger an interactive confirmation prompt unless `--yes-dangerous` is explicitly passed.
 
+## Background sessions
+
+- **Window selection**. Check the window ID before sending input. An app can have several windows with the same title. A hidden or minimized target may return only read-only Accessibility data. Observe the restored window again before continuing.
+- **Preview and stop**. Closing the preview with its close button stops the task. Exiting the client that opened the preview can leave the session running. Use `fastcua session status` to inspect it and `fastcua session stop` to end it.
+- **VM access**. The VM agent can capture the guest screen and send input. Keep it on loopback and use an SSH tunnel for remote access. A non-loopback listener requires an authentication token. Keep `FASTCUA_VM_TOKEN` out of command history, logs and shared configuration.
+
 ## Best Practices for Running Autonomous Agents
 
 - **Avoid `--yes-dangerous` in unattended runs** unless operating inside an isolated VM or dedicated test account.

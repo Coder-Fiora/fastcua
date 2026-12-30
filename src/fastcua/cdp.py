@@ -122,9 +122,16 @@ class _SimpleWS:
         masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
         self.sock.sendall(bytes(header) + masked)
 
+    def readable(self, timeout: float) -> bool:
+        import select
+        return bool(self._extra or select.select([self.sock], [], [], timeout)[0])
+
     def recv_text(self) -> str:
+        fragments: list[bytes] = []
+        in_text = False
         while True:
             b1, b2 = self._read_exact(2)
+            fin = bool(b1 & 0x80)
             opcode = b1 & 0x0F
             masked = bool(b2 & 0x80)
             length = b2 & 0x7F
@@ -145,8 +152,24 @@ class _SimpleWS:
                 pong.extend(bytes(b ^ pm[i & 3] for i, b in enumerate(data[:125])))
                 self.sock.sendall(bytes(pong))
                 continue
-            if opcode in (0x1, 0x0):
-                return data.decode("utf-8", "replace")
+            if opcode == 0xA:  # pong
+                continue
+            if opcode == 0x1:  # text start
+                if fin:
+                    return data.decode("utf-8", "replace")
+                fragments = [data]
+                in_text = True
+                continue
+            if opcode == 0x0:  # continuation
+                if not in_text:
+                    continue
+                fragments.append(data)
+                if fin:
+                    return b"".join(fragments).decode("utf-8", "replace")
+                continue
+            if fin:
+                fragments = []
+                in_text = False
 
     def close(self) -> None:
         try:
@@ -318,13 +341,31 @@ def run_cdp(
     idx = max(0, min(int(tab_index), len(tabs) - 1))
     ws_url = tabs[idx]["webSocketDebuggerUrl"]
 
+    if op_low == "navigate":
+        if not url:
+            return False, "cdp navigate requires url"
+        from .cdp_live import normalize_page_url
+        want_norm = normalize_page_url(url)
+        for i, t in enumerate(tabs):
+            if normalize_page_url(str(t.get("url") or "")) == want_norm:
+                tid = str(t.get("id") or "")
+                if tid:
+                    try:
+                        urllib.request.urlopen(f"http://127.0.0.1:{found_port}/json/activate/{tid}", timeout=1.0).read()
+                    except Exception as e:
+                        _, fresh_tabs = discover_tabs(port=found_port, timeout_s=1.0)
+                        front_id = str(fresh_tabs[0].get("id") or "") if fresh_tabs else ""
+                        if front_id != tid:
+                            return False, f"failed to activate existing tab #{i} for {url}: {e}"
+                return True, f"reused existing tab #{i} for {url}"
+
     try:
         with CDPClient(ws_url, timeout_s=timeout_s) as client:
             if op_low == "navigate":
-                if not url:
-                    return False, "cdp navigate requires url"
                 client.call("Page.enable")
-                client.call("Page.navigate", {"url": url})
+                nav_res = client.call("Page.navigate", {"url": url})
+                if isinstance(nav_res, dict) and nav_res.get("errorText"):
+                    return False, f"cdp navigate failed: {nav_res['errorText']}"
                 return True, f"navigated tab #{idx} to {url}"
             if op_low == "dom":
                 data = client.eval_js(_DOM_EXTRACT_JS)

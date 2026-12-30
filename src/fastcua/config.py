@@ -125,6 +125,17 @@ class Config:
     realtime_max_tokens: int = field(default_factory=lambda: max(16, _envi("REALTIME_MAX_TOKENS", 96)))
     realtime_wait_change_ms: float = field(default_factory=lambda: max(0.0, _envf("REALTIME_WAIT_CHANGE_MS", 0.0)))
     realtime_min_interval_ms: float = field(default_factory=lambda: max(0.0, _envf("REALTIME_MIN_INTERVAL_MS", 0.0)))
+    realtime_backend: str = field(default_factory=lambda: (_env("REALTIME_BACKEND", "auto") or "auto").strip().lower())
+    # None resolves the local caller. Daemon requests supply a PID or 0.
+    preview_owner_pid: int | None = None
+    preview_fps: int = field(default_factory=lambda: max(1, min(30, _envi("PREVIEW_FPS", 30))))
+    realtime_preview: bool = field(default_factory=lambda: _envb("REALTIME_PREVIEW", True))
+    cdp_default_url: str = field(default_factory=lambda: (_env("CDP_DEFAULT_URL") or "").strip() or ("https://" + ".".join(("www", "google", "com"))))
+    cdp_reuse_browser: bool = field(default_factory=lambda: _envb("CDP_REUSE_BROWSER", True))
+    vm_url: str | None = field(default_factory=lambda: _env("VM_URL"))
+    vm_name: str | None = field(default_factory=lambda: _env("VM_NAME"))
+    vm_token: str | None = field(default_factory=lambda: _env("VM_TOKEN"))
+    vm_allow_insecure_http: bool = field(default_factory=lambda: _envb("VM_ALLOW_INSECURE_HTTP", False))
 
     home: Path = field(default_factory=lambda: Path(_env("HOME_DIR", str(Path.home() / ".fastcua"))))
     save_screenshots: bool = field(default_factory=lambda: _envb("SAVE_SHOTS", True))

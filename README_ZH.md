@@ -1,4 +1,4 @@
-# fastcua
+# fastcua 2.0
 
 [English](README.md) | **简体中文** · [MIT License](LICENSE) · Python 3.12+ · macOS
 
@@ -21,6 +21,7 @@ RT 纯视觉实时 (~10-25ms 客户端开销) 零 AX/OCR/settle 的流式 RIL �
 ```bash
 cd fastcua
 uv sync
+uv run fastcua --version
 uv run fastcua doctor --prompt     # 检查权限、屏幕缩放和各步骤耗时
 ```
 
@@ -34,7 +35,7 @@ uv run fastcua doctor --prompt     # 检查权限、屏幕缩放和各步骤耗�
 
 ### 1. 作为 MCP Server 接入（不用写代码）
 
-`fastcua mcp` 通过 stdio 提供 `fastcua_observe`、`fastcua_act`、`fastcua_replay`、`fastcua_locate`、`fastcua_probe`、`fastcua_skills`、`fastcua_run` 这几个工具。截图会直接以图片块返回，同时附上 AX 文本、画面变化和当前应用的脚本提示。Claude Desktop、Cursor、Gemini CLI、OpenCode 或其他支持 MCP 的客户端配好就能用，不用配 `FASTCUA_PLANNER_MODEL`（完整配置见 [`examples/mcp_claude_desktop.json`](examples/mcp_claude_desktop.json)）：
+`fastcua mcp` 通过 stdio 提供 `fastcua_session`、`fastcua_cdp`、`fastcua_observe`、`fastcua_act`、`fastcua_replay`、`fastcua_locate`、`fastcua_probe`、`fastcua_skills`、`fastcua_run` 这几个工具。截图会直接以图片块返回，同时附上 AX 文本、画面变化和当前应用的脚本提示。Claude Desktop、Cursor、Gemini CLI、OpenCode 或其他支持 MCP 的客户端配好就能用，不用配 `FASTCUA_PLANNER_MODEL`（完整配置见 [`examples/mcp_claude_desktop.json`](examples/mcp_claude_desktop.json)）：
 
 ```json
 {
@@ -136,7 +137,39 @@ uv run fastcua skills list | clear | rm <key>
 - **运行日志**：每次运行保存在 `~/.fastcua/runs/<时间戳>/`，`steps.jsonl` 里有每一步的层级、定位方式和耗时，`fastcua report` 可以直接渲染成网页时间线。
 - **跨平台代码**：平台相关实现在 `src/fastcua/backends/`，包含 `MacOSBackend` 和 `WindowsBackend`。
 
+### 实时预览小窗
+
+`session`、MCP、`live` 和 `run --realtime` 的预览独立于模型请求。Chrome 优先推送绑定标签的缩略图，无法推流时仍只抓取该标签。VM 从虚拟机获取 JPEG，PID 模式只采集绑定窗口。静止画面会减少刷新。预览帧不送给模型。
+
+在 macOS 上，预览小窗默认开启，按比例显示完整画面，显示和调整大小时不会抢走当前应用的键盘焦点。将鼠标移入小窗，点「接管操作」可暂停自动化。支持手动接管的后端还会调出目标窗口。点「继续自动」可恢复，点右上角的关闭按钮会停止任务。
+
+fastcua 会跟踪发起预览的 agy 进程，普通终端则跟踪交互式 shell。调用方退出时只关闭预览，后台会话保留。用 `fastcua observe --preview` 重新显示预览，用 `fastcua session stop` 结束会话。
+
+默认目标为 30 FPS。可在启动会话或 MCP 服务之前设置 `FASTCUA_PREVIEW_FPS`（1–30）。实际帧率受网页、设备和网络影响。远程 VM 带宽有限时可尝试 `FASTCUA_PREVIEW_FPS=10`，也可使用 `--no-preview` 关闭小窗。
+
+### 选择应用中的窗口
+
+`fastcua session windows --app Calculator` 只列出已运行应用的普通窗口，不启动应用或切换焦点。先从结果中找到目标的 `window_id`，再把示例中的 123 替换为该编号。
+
+```sh
+fastcua session windows --app Calculator
+fastcua observe --app Calculator --window-id 123
+fastcua session status
+```
+
+`session start`、`observe`、`act` 和 `live` 支持 `--app` 加 `--window-id`。MCP 通过 `fastcua_session` 的 `windows` 操作列出窗口，在 start、observe 或 act 时传入 `app` 和整数 `window_id`。不能与虚拟显示器合用。可观察被遮挡的窗口，但只有绑定窗口位于该应用的最前方时才允许发送 PID 输入。窗口关闭后请重新列出并选择。
+
+### 诊断与恢复
+
+`session status` 的 `preview` 表示预览进程是否存活。`preview_stats` 中的 `fps` 是最近一秒发送到小窗的帧数，静止时可为 0。`capture_ms` 是最近一次成功采集耗时，单位为毫秒。`last_error`、`last_exit`、`restarts` 分别记录错误类型、子进程退出码和本次预览的重启次数。顶层另有 PID 的 `window_id`、`capture_ms`、`capture_error` 和会话的 `resume_error`。
+
+预览意外退出后最多自动重启两次，间隔依次为 0.2 秒和 0.8 秒。若状态为 `failed`，可用 `fastcua observe --preview` 重新打开。手动关闭会停止任务，调用方退出只关闭预览。恢复失败后仍保持暂停并监控目标窗口。
+
+常规测试用 `uv run pytest tests`。设置 `FASTCUA_TEST_HUD=1` 可在已登录的 macOS 桌面验证真实小窗，期间保持前台不变。设置 `FASTCUA_STRESS_SECONDS=120` 可运行两分钟的接管与断线测试。
+
 ## 安全机制
+
+macOS 上，fastcua 新启动的 Chromium 浏览器使用 `--use-mock-keychain`，避免后台启动时请求登录钥匙串。此设置仅用于自动化专用浏览器，不适合保存密码。新建的常驻浏览器使用 `~/.fastcua/chrome-profile-mock`，旧的 `chrome-profile` 保持原样。首次使用新目录时可能需要重新登录网站。附加到现有浏览器时不改变其启动参数。
 
 详细说明见 [`SECURITY.md`](SECURITY.md)：
 
@@ -146,6 +179,13 @@ uv run fastcua skills list | clear | rm <key>
 - 删除、发送、支付、提交，以及危险的 AppleScript / CDP / Shell 操作默认会弹窗或要求确认（传 `--yes-dangerous` 跳过）；没开 `--allow-shell` 时默认禁止 AppleScript 里的 `do shell script`
 
 ## 更新日志
+
+### 2.0.0 · 2026-12-30 · 后台会话与手动接管
+
+- 通过 CLI 或 MCP 连接已有的 macOS 窗口、独立的 Chromium 标签页或虚拟机。用 `session windows --app` 列出窗口，再用 `--window-id` 绑定目标。
+- 预览小窗默认开启，显示时保留当前应用的键盘焦点。需要修改操作时，点「接管操作」，完成后点「继续自动」。
+- 目标隐藏或最小化时，仅在能确认窗口归属时提供只读辅助功能信息。窗口恢复后需要重新观察才能输入。意外断线时阻止自动切回桌面。
+- `fastcua session status` 显示采集耗时、预览帧率和恢复信息。预览进程异常退出后最多重启两次。
 
 ### 2026-12-29 — 纯视觉高频实时交互模式（`fastcua live`）
 - **极简 RIL 协议与流式执行（`ril.py`、`vlm.py`）**：新增紧凑交互语言 RIL（`«click!x,y»`、`«drag!...»`、`«type!"..."»`、`«key!...»`、`«scroll!...»`、`«noop!»`、`«done!»`），单次点击输出从 ~50–80 token 压缩至 ~6–9 token；新增 SSE 长连接流式推理 `vlm.chat_stream()`，支持边生成边打字（自动将 `\n`/`\t` 路由为真实回车/Tab 按键）。

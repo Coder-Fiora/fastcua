@@ -5,13 +5,17 @@ Top-level keeps stdlib-only imports so thin-client calls via the daemon start in
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+from . import __version__
 
 
 def _home_dir() -> Path:
@@ -22,12 +26,63 @@ def _sock_path() -> Path:
     return _home_dir() / "daemon.sock"
 
 
+def _pid_path() -> Path:
+    return _sock_path().with_suffix(".pid")
+
+
+def _active_session_path() -> Path:
+    return _sock_path().with_name("active_session.json")
+
+
+def _read_active_session_marker() -> dict | None:
+    mp = _active_session_path()
+    if not mp.exists():
+        return None
+    try:
+        data = json.loads(mp.read_text("utf-8"))
+    except Exception as e:
+        return {"state": "disconnected", "corrupted": True, "reason": f"corrupted marker: {e}"}
+    if not isinstance(data, dict):
+        return {"state": "disconnected", "corrupted": True, "reason": "invalid marker format"}
+    if data.get("state") == "disconnected":
+        return {**data, "state": "disconnected"}
+    if data.get("session_id"):
+        return {**data, "state": "active"}
+    return {"state": "disconnected", "corrupted": True, "reason": "missing session_id in marker"}
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid or int(pid) <= 0:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_daemon_pid() -> int | None:
+    pp = _pid_path()
+    try:
+        if pp.exists():
+            data = json.loads(pp.read_text("utf-8"))
+            pid = int(data.get("pid") or 0)
+            return pid if pid > 0 else None
+    except Exception:
+        pass
+    return None
+
+
 def _src_mtime() -> float:
     root = Path(__file__).resolve().parent
     return max((p.stat().st_mtime for p in root.glob("*.py")), default=0.0)
 
 
-def _rpc(op: str, payload: dict | None = None, timeout: float = 120.0) -> dict:
+def _rpc(op: str, payload: dict | None = None, timeout: float | None = 120.0) -> dict:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     s.connect(str(_sock_path()))
@@ -45,7 +100,56 @@ def _rpc(op: str, payload: dict | None = None, timeout: float = 120.0) -> dict:
         return json.loads(b"".join(chunks).decode())
 
 
-def _spawn_daemon() -> bool:
+def _stop_existing_daemon(timeout_s: float = 3.0) -> bool:
+    sp = _sock_path()
+    pp = _pid_path()
+    old_pid = _read_daemon_pid()
+    had_any = sp.exists() or (old_pid is not None and _pid_alive(old_pid))
+    if not had_any:
+        if pp.exists():
+            pp.unlink(missing_ok=True)
+        return False
+    if sp.exists():
+        if old_pid is None:
+            try:
+                pong = _rpc("ping", timeout=0.4)
+                if pong.get("pid"):
+                    old_pid = int(pong["pid"])
+            except Exception:
+                pass
+        try:
+            _rpc("stop", timeout=1.0)
+        except Exception:
+            pass
+    if old_pid is not None and _pid_alive(old_pid):
+        deadline = time.monotonic() + max(0.2, float(timeout_s))
+        while time.monotonic() < deadline:
+            if not _pid_alive(old_pid):
+                break
+            time.sleep(0.05)
+        if _pid_alive(old_pid):
+            try:
+                os.kill(int(old_pid), signal.SIGTERM)
+            except Exception:
+                pass
+            deadline2 = time.monotonic() + 1.0
+            while time.monotonic() < deadline2:
+                if not _pid_alive(old_pid):
+                    break
+                time.sleep(0.05)
+    else:
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and sp.exists():
+            time.sleep(0.04)
+    sp.unlink(missing_ok=True)
+    if pp.exists():
+        cur_pid = _read_daemon_pid()
+        if cur_pid is None or cur_pid == old_pid or not _pid_alive(cur_pid):
+            pp.unlink(missing_ok=True)
+    return True
+
+
+def _spawn_daemon(*, exclude_pid: int | None = None) -> bool:
     sp = _sock_path()
     log_path = _home_dir() / "daemon.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -58,7 +162,8 @@ def _spawn_daemon() -> bool:
     while time.monotonic() < deadline:
         if sp.exists():
             try:
-                if _rpc("ping", timeout=0.3).get("ok"):
+                pong = _rpc("ping", timeout=0.3)
+                if pong.get("ok") and (exclude_pid is None or pong.get("pid") != exclude_pid):
                     return True
             except Exception:
                 pass
@@ -68,6 +173,7 @@ def _spawn_daemon() -> bool:
 
 def _ensure_daemon(*, check_fresh: bool = False) -> bool:
     sp = _sock_path()
+    exclude_pid: int | None = None
     if sp.exists():
         if not check_fresh:
             return True  # Skip extra ping round-trip; `cli` RPC validates mtime inline
@@ -76,11 +182,18 @@ def _ensure_daemon(*, check_fresh: bool = False) -> bool:
             pong = _rpc("ping", timeout=0.5)
             if pong.get("ok") and abs(float(pong.get("mtime", 0)) - want_mtime) < 1e-3:
                 return True
-            _rpc("stop", timeout=0.5)  # stale code -> replace daemon
-            time.sleep(0.04)
+            exclude_pid = int(pong.get("pid")) if pong.get("pid") else None
         except Exception:
-            sp.unlink(missing_ok=True)
-    return _spawn_daemon()
+            pass
+        _stop_existing_daemon()
+    elif _read_daemon_pid() is not None:
+        old_pid = _read_daemon_pid()
+        if _pid_alive(old_pid):
+            exclude_pid = old_pid
+            _stop_existing_daemon()
+        else:
+            _pid_path().unlink(missing_ok=True)
+    return _spawn_daemon(exclude_pid=exclude_pid)
 
 
 # ------------------------------------------------------------------ heavy commands (lazy imports)
@@ -148,25 +261,55 @@ def _print_observation(cfg, *, p=None, full: bool = False, ocr_mode: str = "auto
         else True if (shot is True or use_som or roi is not None or out_path is not None or not from_act)
         else (not act_ok or not cfg.lazy_screenshots)
     )
+    bg_sess = agent._require_live_bg_session() if agent is not None else None
     if p is None:
-        if full:
-            _, info = frontmost_window()
-            frame = capture()
-            cap_f = True
+        if bg_sess is not None:
+            from .session import WindowImageUnavailable
+            try:
+                p = agent.observe(
+                    fresh=True,
+                    ax_on=True,
+                    ocr_on=(ocr_mode == "always" and not roi),
+                    ocr_accurate=(ocr_mode != "fast"),
+                )
+            except WindowImageUnavailable as exc:
+                agent.perc = None
+                agent._last_obs_lines = None
+                (cfg.home / "tmp" / "observe.jpg").unlink(missing_ok=True)
+                if (bg_sess.backend != "pid" or from_act or shot or out_path or roi or use_som
+                        or ocr_mode in ("always", "fast")):
+                    raise
+                nodes = bg_sess.ax_nodes()
+                if not nodes or not bg_sess.is_alive():
+                    raise
+                summary = ax.summarize(nodes, limit=80)
+                if not summary.strip():
+                    raise
+                print(f"app: {bg_sess.app} (pid={bg_sess.backend_obj.pid}) | read-only AX")
+                print(f"screenshot: skipped ({exc}). Restore the full window and observe again before input.")
+                print(f"ax ({len(nodes)} total):\n{summary}")
+                return
         else:
-            frame, info = None, None
-            cap_f = need_eager_shot or ocr_mode in ("always", "fast") or not ax.is_trusted()
-        p = Perception(cfg, frame=frame, info=info, capture_frame=cap_f).prefetch(
-            ax_on=True, ocr_on=(ocr_mode == "always" and not roi))
-        if ocr_mode == "fast" and not roi:
-            p.ocr_future(accurate=False)
+            if full:
+                _, info = frontmost_window()
+                frame = capture()
+                cap_f = True
+            else:
+                frame, info = None, None
+                cap_f = need_eager_shot or ocr_mode in ("always", "fast") or not ax.is_trusted()
+            p = Perception(cfg, frame=frame, info=info, capture_frame=cap_f).prefetch(
+                ax_on=True, ocr_on=(ocr_mode == "always" and not roi))
+            if ocr_mode == "fast" and not roi:
+                p.ocr_future(accurate=False)
     elif (ocr_mode in ("always", "fast")) and not roi:
         p.ocr_future(accurate=(ocr_mode != "fast"))
 
     if agent is not None:
         agent.perc = p
+        if bg_sess is not None and p.has_frame:
+            bg_sess.push_preview(p.frame, status=p.info.get("window_title") or "observe")
 
-    nodes = p.ax_nodes() if ax.is_trusted() else []
+    nodes = p.ax_nodes() if (p.has_custom_ax or ax.is_trusted()) else []
     sr = p.screen_rect
     roi_rect = parse_roi(roi, sr) if roi else None
     view_rect = roi_rect or sr
@@ -199,9 +342,12 @@ def _print_observation(cfg, *, p=None, full: bool = False, ocr_mode: str = "auto
         shot_note = "skipped (--no-shot)" if shot is False else "skipped (ax ok; pass --shot to save)"
 
     prev_obs = getattr(agent, "_last_obs_lines", None) if (diff_mode and agent is not None) else None
-    print(f"app: {p.info.get('app', '?')} ({p.info.get('bundle', '')}) | title: {p.info.get('window_title', '')!r}")
+    app_line = f"app: {p.info.get('app', '?')} ({p.info.get('bundle', '')}) | title: {p.info.get('window_title', '')!r}"
+    if p.info.get("url"):
+        app_line += f" | url: {p.info['url']}"
+    print(app_line)
     print(f"rect: ({view_rect.x:.0f},{view_rect.y:.0f}) {view_rect.w:.0f}x{view_rect.h:.0f}pt | screenshot: {shot_note}")
-    if getattr(cfg, "auto_script", True):
+    if getattr(cfg, "auto_script", True) and p.info.get("backend") not in ("cdp", "vm"):
         from . import scripting
         cap = scripting.probe_app_scriptability(p.info.get("app", ""), p.info.get("bundle", ""), p.info.get("pid"))
         sh = cap.format_for_planner()
@@ -241,6 +387,11 @@ def _print_observation(cfg, *, p=None, full: bool = False, ocr_mode: str = "auto
                 print("\n".join("  " + ln for ln in ocr_lines_str))
     if agent is not None:
         agent._last_obs_lines = {"ax": ax_lines, "ocr": ocr_lines_str if run_ocr else None}
+    if bg_sess is not None and bg_sess.backend == "pid" and not from_act and p.has_frame:
+        bg_sess.backend_obj.acknowledge_observation(p.info)
+        if bg_sess.preview_requested and bg_sess.preview is None:
+            bg_sess.ensure_preview(True, owner_pid=cfg.preview_owner_pid)
+            bg_sess.push_preview(p.frame, status="observe")
 
 
 def cmd_doctor(args, cfg, agent=None) -> int:
@@ -364,19 +515,187 @@ def _shot_flag(args) -> bool | None:
     return None
 
 
+def _has_session_start_flags(args) -> bool:
+    return any([
+        getattr(args, "backend", None) in ("auto", "cdp", "pid", "vm"),
+        bool(getattr(args, "task", None)),
+        getattr(args, "url", None) is not None,
+        getattr(args, "app", None) is not None,
+        getattr(args, "cdp_port", None) is not None,
+        bool(getattr(args, "virtual_display", False)),
+        getattr(args, "window_id", None) is not None,
+        getattr(args, "vm_url", None) is not None,
+        getattr(args, "vm_name", None) is not None,
+        getattr(args, "vm_token", None) is not None,
+        getattr(args, "vm_allow_insecure_http", None) is not None,
+        getattr(args, "headless", None) is not None,
+    ])
+
+
+def _apply_session_flags(args, cfg, agent, *, is_ephemeral_agent: bool) -> tuple[bool, bool]:
+    if getattr(args, "backend", None) == "desktop":
+        if getattr(args, "window_id", None) is not None:
+            raise ValueError("--window-id cannot target the desktop")
+        return True, False
+    if _has_session_start_flags(args):
+        was_active = agent.in_background
+        sess = agent.start_session(
+            task=getattr(args, "task", None) or "",
+            backend=getattr(args, "backend", None),
+            url=getattr(args, "url", None),
+            app=getattr(args, "app", None),
+            headless=getattr(args, "headless", None),
+            cdp_port=getattr(args, "cdp_port", None),
+            virtual_display=bool(getattr(args, "virtual_display", False)),
+            window_id=getattr(args, "window_id", None),
+            vm_url=getattr(args, "vm_url", None),
+            vm_name=getattr(args, "vm_name", None),
+            vm_token=getattr(args, "vm_token", None),
+            vm_allow_insecure_http=getattr(args, "vm_allow_insecure_http", None),
+            preview=getattr(args, "preview", None),
+        )
+        return False, bool(is_ephemeral_agent and sess is not None and not was_active)
+    agent._require_live_bg_session()
+    if agent.in_background and agent.bg_session is not None and getattr(args, "preview", None) is not None:
+        agent.bg_session.ensure_preview(bool(args.preview), owner_pid=cfg.preview_owner_pid)
+    return False, False
+
+
+def cmd_session(args, cfg, agent=None) -> int:
+    from .agent import Agent
+    a = agent or Agent(cfg)
+    a.configure(cfg)
+    if args.action == "status":
+        print(json.dumps(a.session_status(), ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "stop":
+        closed = a.close_session()
+        print("session stopped" if closed else "no active background session")
+        return 0
+    if args.action == "takeover":
+        if not a.in_background or a.bg_session is None:
+            print("■ no active background session to take over")
+            return 1
+        a.bg_session.takeover()
+        print(json.dumps(a.bg_session.info_dict(), ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "resume":
+        if not a.in_background or a.bg_session is None:
+            print("■ no active background session to resume")
+            return 1
+        if not a.bg_session.resume():
+            print("■ resume cancelled or no longer paused")
+            return 1
+        print(json.dumps(a.bg_session.info_dict(), ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "wait-resume":
+        if not a.in_background or a.bg_session is None:
+            print("■ no active background session")
+            return 1
+        outcome = a.bg_session.wait_for_resume_event(timeout_s=getattr(args, "timeout", None))
+        if outcome == "stopped":
+            print("[SESSION_STOPPED] Background session stopped.")
+            return 0
+        if outcome == "replaced":
+            print("[WAIT_REPLACED] Replaced by a newer wait-resume listener.")
+            return 0
+        if outcome == "timeout":
+            print("[WAIT_TIMEOUT] Timed out waiting for user resume.")
+            return 1
+        a.bg_session.consume_user_intervened()
+        a.perc = None
+        if not getattr(args, "no_observe", False):
+            _print_observation(
+                cfg,
+                p=None,
+                ocr_mode=_ocr_mode(args),
+                som=getattr(args, "som", False),
+                som_all=getattr(args, "som_all", False),
+                shot=_shot_flag(args),
+                from_act=False,
+                diff_mode=getattr(args, "diff", False),
+                agent=a,
+            )
+        print(
+            "⏸▶ [USER_TAKEOVER_RESUMED] User clicked '继续自动' in the PiP preview HUD. "
+            "Inspect the updated screen above, determine what the user did, and immediately "
+            "continue executing the next step without asking the user to type '继续'."
+        )
+        return 0
+    if args.action == "windows":
+        from .bg_macos import list_app_windows
+        if not args.app or args.backend not in (None, "pid", "auto"):
+            print("■ session windows requires --app for the pid backend")
+            return 1
+        try:
+            print(json.dumps(list_app_windows(args.app), ensure_ascii=False, indent=2))
+            return 0
+        except (RuntimeError, ValueError) as exc:
+            print(f"■ cannot list windows: {exc}")
+            return 1
+    if args.action == "start":
+        if getattr(args, "backend", None) == "desktop":
+            if args.window_id is not None:
+                print("■ --window-id cannot target the desktop")
+                return 1
+            a.close_session()
+            print(json.dumps({"alive": False, "backend": "desktop"}, ensure_ascii=False, indent=2))
+            return 0
+        try:
+            sess = a.start_session(
+                task=args.task or "",
+                backend=args.backend,
+                url=args.url,
+                app=args.app,
+                headless=args.headless,
+                cdp_port=args.cdp_port,
+                virtual_display=bool(args.virtual_display),
+                window_id=args.window_id,
+                vm_url=args.vm_url,
+                vm_name=args.vm_name,
+                vm_token=args.vm_token,
+                vm_allow_insecure_http=args.vm_allow_insecure_http,
+                preview=args.preview,
+                reset=bool(args.reset),
+                default_to_cdp=True,
+            )
+        except Exception as e:
+            print(f"■ session start failed: {e}")
+            return 1
+        if sess is None:
+            print(json.dumps({"alive": False, "backend": "desktop"}, ensure_ascii=False, indent=2))
+            return 0
+        print(json.dumps(sess.info_dict(), ensure_ascii=False, indent=2))
+        return 0
+    return 1
+
+
 def cmd_observe(args, cfg, agent=None) -> int:
+    from .agent import Agent
     from .capture import ScreenLockedError
     if args.delay:
         time.sleep(args.delay)
+    is_ephemeral = agent is None
+    a = agent or Agent(cfg)
+    a.configure(cfg)
     try:
-        _print_observation(cfg, full=args.full, ocr_mode=_ocr_mode(args),
-                           out_path=Path(args.out) if args.out else None,
-                           som=args.som, som_all=getattr(args, "som_all", False),
-                           roi=args.roi, shot=_shot_flag(args), from_act=False,
-                           diff_mode=getattr(args, "diff", False), agent=agent)
-    except ScreenLockedError as e:
+        use_desktop, created_ephemeral = _apply_session_flags(args, cfg, a, is_ephemeral_agent=is_ephemeral)
+    except Exception as e:
+        print(f"■ session error: {e}")
+        return 1
+    try:
+        with (a.desktop_override() if use_desktop else contextlib.nullcontext()):
+            _print_observation(cfg, full=args.full, ocr_mode=_ocr_mode(args),
+                               out_path=Path(args.out) if args.out else None,
+                               som=args.som, som_all=getattr(args, "som_all", False),
+                               roi=args.roi, shot=_shot_flag(args), from_act=False,
+                               diff_mode=getattr(args, "diff", False), agent=a)
+    except (ScreenLockedError, RuntimeError) as e:
         print(f"■ {e}")
         return 1
+    finally:
+        if created_ephemeral or (a.bg_session is not None and a.bg_session.stopped_by_user):
+            a.close_session()
     return 0
 
 
@@ -384,6 +703,7 @@ def cmd_act(args, cfg, agent=None) -> int:
     from .agent import Agent
     from .capture import ScreenLockedError, frontmost_window
     from .safety import Aborted
+    from .session import TakeoverResumed
     from .skills import SkillStore, normalize_task
 
     if args.yes_dangerous:
@@ -398,45 +718,72 @@ def cmd_act(args, cfg, agent=None) -> int:
     except Exception as e:
         print(f"■ invalid input: {e}")
         return 1
+    is_ephemeral = agent is None
     a = agent or Agent(cfg)
     a.configure(cfg)
-    start_bundle = frontmost_window()[1].get("bundle", "") if args.skill else ""
+    try:
+        use_desktop, created_ephemeral = _apply_session_flags(args, cfg, a, is_ephemeral_agent=is_ephemeral)
+    except Exception as e:
+        print(f"■ session error: {e}")
+        return 1
+    if use_desktop or not a.in_background:
+        a.safety.reset()
     ocr_mode = _ocr_mode(args)
     traj = []
     ok = True
     try:
-        for i, st in enumerate(steps):
-            has_next_target = i + 1 < len(steps) and steps[i + 1].needs_target
-            is_last_observe = i == len(steps) - 1 and not args.no_observe
-            want_ocr_last = is_last_observe and ocr_mode in ("always", "fast")
-            r = a.execute(
-                st,
-                prefetch_next=(has_next_target or is_last_observe),
-                prefetch_ocr=want_ocr_last,
-                ocr_accurate=(ocr_mode != "fast"),
-            )
-            if not r.ok:
-                ok = False
-                break
-            traj.append((st, None, r.hit, r.before))
-        if ok and args.skill and traj:
-            key = SkillStore.make_key(normalize_task(args.skill, params), start_bundle)
-            a._save_skill(key, args.skill, params, start_bundle, traj)
-    except (Aborted, ScreenLockedError) as e:
+        with (a.desktop_override() if use_desktop else contextlib.nullcontext()):
+            start_bundle = (
+                f"fastcua.{a.bg_session.backend}"
+                if (a.in_background and a.bg_session is not None)
+                else frontmost_window()[1].get("bundle", "")
+            ) if args.skill else ""
+            for i, st in enumerate(steps):
+                has_next_target = i + 1 < len(steps) and steps[i + 1].needs_target
+                is_last_observe = i == len(steps) - 1 and not args.no_observe
+                want_ocr_last = is_last_observe and ocr_mode in ("always", "fast")
+                r = a.execute(
+                    st,
+                    prefetch_next=(has_next_target or is_last_observe),
+                    prefetch_ocr=want_ocr_last,
+                    ocr_accurate=(ocr_mode != "fast"),
+                )
+                if not r.ok:
+                    ok = False
+                    break
+                traj.append((st, None, r.hit, r.before))
+            if ok and args.skill and traj:
+                key = SkillStore.make_key(normalize_task(args.skill, params), start_bundle)
+                a._save_skill(key, args.skill, params, start_bundle, traj)
+            if not args.no_observe:
+                _print_observation(cfg, p=a.perc if ok else None, ocr_mode=ocr_mode,
+                                   out_path=Path(args.out) if args.out else None,
+                                   som=args.som, som_all=getattr(args, "som_all", False),
+                                   shot=_shot_flag(args), from_act=True, act_ok=ok,
+                                   diff_mode=getattr(args, "diff", False), agent=a)
+    except TakeoverResumed:
+        if not args.no_observe:
+            a.perc = None
+            try:
+                _print_observation(cfg, p=None, ocr_mode=ocr_mode,
+                                   out_path=Path(args.out) if args.out else None,
+                                   som=args.som, som_all=getattr(args, "som_all", False),
+                                   shot=_shot_flag(args), from_act=True, act_ok=False,
+                                   diff_mode=getattr(args, "diff", False), agent=a)
+            except ScreenLockedError:
+                pass
+        print(
+            "⏸▶ [USER_TAKEOVER_RESUMED] User took over and handed control back; "
+            "skipped remaining pre-planned step(s). Re-inspect the updated screen above and decide the next step."
+        )
+        return 3
+    except (Aborted, ScreenLockedError, RuntimeError) as e:
         print(f"■ aborted: {e}")
         return 1
     finally:
         a.safety.stop()
-    if not args.no_observe:
-        try:
-            _print_observation(cfg, p=a.perc if ok else None, ocr_mode=ocr_mode,
-                               out_path=Path(args.out) if args.out else None,
-                               som=args.som, som_all=getattr(args, "som_all", False),
-                               shot=_shot_flag(args), from_act=True, act_ok=ok,
-                               diff_mode=getattr(args, "diff", False), agent=a)
-        except ScreenLockedError as e:
-            print(f"■ {e}")
-            return 1
+        if created_ephemeral or getattr(args, "close_session", False) or (a.bg_session is not None and a.bg_session.stopped_by_user):
+            a.close_session()
     return 0 if ok else 1
 
 
@@ -444,16 +791,34 @@ def cmd_locate(args, cfg, agent=None) -> int:
     from .capture import ScreenLockedError
     from .grounding import Grounder, Perception
     from .plan import Step
+    from .safety import Aborted
+    from .session import TakeoverResumed
     if args.delay:
         print(f"switch to the target window... ({args.delay}s)")
         time.sleep(args.delay)
     t = time.monotonic()
     ocr_m = _ocr_mode(args)
     try:
+        sess = agent._require_live_bg_session() if agent is not None else None
+        in_bg = sess is not None
+        start_rev = sess.takeover_rev if sess is not None else None
+        if sess is not None and (sess.paused or sess.user_intervened):
+            agent.perc = None
+            if args.move or args.click:
+                agent._wait_if_paused(sess, raise_if_intervened=True)
+                start_rev = sess.takeover_rev
         if agent is not None and agent.perc is not None:
             p = agent.perc
             if ocr_m in ("always", "fast"):
                 p.ocr_future(accurate=(ocr_m != "fast"))
+        elif in_bg:
+            p = agent.observe(
+                fresh=True,
+                ax_on=True,
+                ocr_on=(ocr_m == "always"),
+                ocr_accurate=(ocr_m != "fast"),
+                consume_intervened=False,
+            )
         else:
             p = Perception(cfg, capture_frame=(ocr_m in ("always", "fast"))).prefetch(
                 ax_on=True, ocr_on=(ocr_m == "always"),
@@ -465,7 +830,10 @@ def cmd_locate(args, cfg, agent=None) -> int:
                     near=getattr(args, "near", None), index=getattr(args, "index", None),
                     som=args.som, roi=args.roi)
         hit = Grounder(cfg).locate(step, p)
-    except ScreenLockedError as e:
+    except TakeoverResumed:
+        print("⏸▶ [USER_TAKEOVER_RESUMED] User took over; cached locate/action aborted.")
+        return 3
+    except (Aborted, ScreenLockedError, RuntimeError) as e:
         print(f"■ {e}")
         return 1
     print(f"capture {t_cap:.0f} ms | perception {p.timings}")
@@ -474,9 +842,32 @@ def cmd_locate(args, cfg, agent=None) -> int:
         return 1
     print(f"hit ({hit.x:.0f},{hit.y:.0f}) via {hit.source} conf={hit.conf:.2f} in {hit.ms:.0f} ms  {hit.detail}")
     if args.move or args.click:
-        from .actions import Input
-        inp = Input(cfg.click_hold_ms)
-        inp.click(hit.x, hit.y) if args.click else inp.move(hit.x, hit.y)
+        try:
+            if in_bg and sess is not None and agent is not None:
+                if sess.paused or sess.user_intervened:
+                    agent.perc = None
+                    agent._wait_if_paused(sess, raise_if_intervened=True)
+                agent._assert_pinned_bg_session(sess, start_rev)
+                inp = sess.input
+                inp.click(hit.x, hit.y) if args.click else inp.move(hit.x, hit.y)
+                if p.has_frame:
+                    sess.push_preview(
+                        p.frame,
+                        cursor_xy=(hit.x, hit.y),
+                        click=bool(args.click),
+                        status=f"locate {args.label or args.target or ''}",
+                        bump_step=True,
+                    )
+            else:
+                from .actions import Input
+                inp = Input(cfg.click_hold_ms)
+                inp.click(hit.x, hit.y) if args.click else inp.move(hit.x, hit.y)
+        except TakeoverResumed:
+            print("⏸▶ [USER_TAKEOVER_RESUMED] User took over; locate action aborted.")
+            return 3
+        except (Aborted, RuntimeError) as e:
+            print(f"■ {e}")
+            return 1
     return 0
 
 
@@ -532,14 +923,38 @@ def cmd_live(args, cfg, agent=None) -> int:
         time.sleep(args.delay)
     a = agent or Agent(cfg)
     a.configure(cfg)
-    ok = a.run_realtime(
-        args.task,
-        region=region,
-        full=args.full,
-        max_turns=args.max_turns,
-        wait_change_ms=args.wait_change_ms,
-    )
+    try:
+        ok = a.run_realtime(
+            args.task,
+            region=region,
+            full=args.full,
+            max_turns=args.max_turns,
+            wait_change_ms=args.wait_change_ms,
+            backend=args.backend,
+            preview=args.preview,
+            url=args.url,
+            app=args.app,
+            headless=args.headless,
+            cdp_port=args.cdp_port,
+            vm_url=args.vm_url,
+            vm_name=args.vm_name,
+            vm_token=args.vm_token,
+            vm_allow_insecure_http=args.vm_allow_insecure_http,
+            virtual_display=args.virtual_display,
+            window_id=args.window_id,
+        )
+    except Exception as e:
+        print(f"■ live error: {e}")
+        return 1
     return 0 if ok else 1
+
+
+def cmd_vm_agent(args, cfg, agent=None) -> int:
+    from .vm_backend import VMBridgeServer
+    token = args.token if args.token is not None else cfg.vm_token
+    srv = VMBridgeServer(host=args.host, port=args.port, token=token)
+    srv.serve_forever()
+    return 0
 
 
 def cmd_replay(args, cfg, agent=None) -> int:
@@ -672,15 +1087,8 @@ def cmd_daemon(args) -> int:
         print("daemon running" if ok else "failed to start daemon")
         return 0 if ok else 1
     if args.action == "stop":
-        if not sp.exists():
-            print("daemon not running")
-            return 0
-        try:
-            _rpc("stop", timeout=1.0)
-            print("stopped")
-        except Exception:
-            sp.unlink(missing_ok=True)
-            print("cleaned stale socket")
+        stopped = _stop_existing_daemon()
+        print("stopped" if stopped else "daemon not running")
         return 0
     if args.action == "status":
         if not sp.exists():
@@ -696,8 +1104,29 @@ def cmd_daemon(args) -> int:
     return 1
 
 
+def _add_session_flags(p: argparse.ArgumentParser, *, include_reset: bool = False, include_close: bool = False) -> None:
+    p.add_argument("--backend", choices=["auto", "desktop", "cdp", "pid", "vm"], default=None, help="execution backend: auto, desktop, cdp (isolated browser), pid (background macOS app), vm")
+    p.add_argument("--task", default=None, help="natural-language task hint for auto backend selection")
+    p.add_argument("--url", default=None, help="initial or target URL for --backend cdp")
+    p.add_argument("--app", default=None, help="target macOS application name for --backend pid")
+    p.add_argument("--window-id", type=int, help="bind a window listed by session windows --app NAME")
+    p.add_argument("--headless", action=argparse.BooleanOptionalAction, default=None, help="run --backend cdp headless (omit: hidden headed window for takeover; --headless: headless Chromium; --no-headless: visible window)")
+    p.add_argument("--preview", action=argparse.BooleanOptionalAction, default=None, help="show top-right floating PiP preview HUD (default on)")
+    p.add_argument("--cdp-port", type=int, default=None, help="attach to or launch --backend cdp on this local port")
+    p.add_argument("--virtual-display", action="store_true", help="move --backend pid app onto headless CGVirtualDisplay when available")
+    p.add_argument("--vm-url", default=None, help="guest vm-agent HTTP endpoint for --backend vm")
+    p.add_argument("--vm-name", default=None, help="local lume/tart VM name for --backend vm")
+    p.add_argument("--vm-token", default=None, help="bearer token for vm-agent auth")
+    p.add_argument("--vm-allow-insecure-http", action="store_true", default=None, help="allow plaintext HTTP to non-loopback VM hosts")
+    if include_reset:
+        p.add_argument("--reset", action="store_true", help="reset session task state and reload the bound page (reuses compatible browser profile unless backend/options changed)")
+    if include_close:
+        p.add_argument("--close-session", action="store_true", help="close the active background session after this batch")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser("fastcua", description="Fast tiered computer-use agent for macOS")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     ap.add_argument("--no-daemon", action="store_true", help="run directly in this process without the background daemon")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -705,7 +1134,21 @@ def _build_parser() -> argparse.ArgumentParser:
     d.add_argument("--prompt", action="store_true", help="trigger the macOS permission prompts")
     d.add_argument("--models", action="store_true", help="also benchmark the grounder endpoint")
 
-    o = sub.add_parser("observe", help="capture active window + AX tree + optional OCR + screenshot")
+    ss = sub.add_parser("session", help="manage persistent isolated background session (cdp/pid/vm + PiP preview)")
+    ss.add_argument("action", choices=["start", "windows", "status", "stop", "takeover", "resume", "wait-resume"])
+    ss.add_argument("--no-observe", action="store_true", help="skip printing observation after wait-resume")
+    ss.add_argument("--ocr", action="store_true")
+    ss.add_argument("--ocr-fast", action="store_true")
+    ss.add_argument("--no-ocr", action="store_true")
+    ss.add_argument("--diff", action="store_true")
+    ss.add_argument("--som", action="store_true")
+    ss.add_argument("--som-all", action="store_true")
+    ss.add_argument("--shot", action="store_true")
+    ss.add_argument("--no-shot", action="store_true")
+    ss.add_argument("--timeout", type=float, default=None, help="optional timeout seconds for wait-resume")
+    _add_session_flags(ss, include_reset=True)
+
+    o = sub.add_parser("observe", help="capture active window or background session + AX tree + optional OCR + screenshot")
     o.add_argument("--ocr", action="store_true", help="always run accurate Vision OCR")
     o.add_argument("--ocr-fast", action="store_true", help="run fast ASCII/EN Vision OCR (~30ms)")
     o.add_argument("--no-ocr", action="store_true", help="skip OCR even if AX tree is sparse")
@@ -718,6 +1161,7 @@ def _build_parser() -> argparse.ArgumentParser:
     o.add_argument("--no-shot", action="store_true", help="skip encoding/saving observe.jpg")
     o.add_argument("--out", help="screenshot output path (default ~/.fastcua/tmp/observe.jpg)")
     o.add_argument("--delay", type=float, default=0)
+    _add_session_flags(o)
 
     a = sub.add_parser("act", help="execute semantic step(s) JSON via L1 grounding, then observe")
     a.add_argument("steps", help="JSON step/list, @file.json, or - for stdin")
@@ -736,6 +1180,7 @@ def _build_parser() -> argparse.ArgumentParser:
     a.add_argument("--out")
     a.add_argument("--delay", type=float, default=0)
     a.add_argument("--yes-dangerous", action="store_true")
+    _add_session_flags(a, include_close=True)
 
     l = sub.add_parser("locate", help="debug L1 grounding for one element")
     l.add_argument("label", nargs="?")
@@ -763,8 +1208,20 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--realtime", action="store_true", help="use pure-vision streaming RIL loop (zero AX/OCR/settle)")
     r.add_argument("--yes-dangerous", action="store_true")
 
-    lv = sub.add_parser("live", help="pure-vision high-frequency RIL mode (Canvas, games, Aim Trainer, unfamiliar UI)")
+    lv = sub.add_parser("live", help="pure-vision high-frequency RIL mode (Canvas, games, Aim Trainer, background backends)")
     lv.add_argument("task")
+    lv.add_argument("--backend", choices=["auto", "desktop", "cdp", "pid", "vm"], default=None, help="execution backend: auto (default, inferred from task), desktop, cdp (isolated browser), pid (background macOS app), vm (local VM)")
+    lv.add_argument("--preview", action=argparse.BooleanOptionalAction, default=None, help="show top-right floating PiP preview HUD (default: on; pass --no-preview to disable)")
+    lv.add_argument("--url", default=None, help="initial URL for --backend cdp")
+    lv.add_argument("--headless", action="store_true", help="run --backend cdp browser headless")
+    lv.add_argument("--cdp-port", type=int, default=None, help="attach to or launch --backend cdp on this local port")
+    lv.add_argument("--app", default=None, help="target macOS application name for --backend pid")
+    lv.add_argument("--window-id", type=int, help="bind a window listed by session windows --app NAME")
+    lv.add_argument("--virtual-display", action="store_true", help="move --backend pid app onto a headless CGVirtualDisplay when available")
+    lv.add_argument("--vm-url", default=None, help="guest vm-agent HTTP endpoint for --backend vm (host and port)")
+    lv.add_argument("--vm-name", default=None, help="local lume/tart VM name for --backend vm auto-IP discovery")
+    lv.add_argument("--vm-token", default=None, help="bearer token for vm-agent auth (or set FASTCUA_VM_TOKEN)")
+    lv.add_argument("--vm-allow-insecure-http", action="store_true", default=None, help="explicitly allow plaintext HTTP to non-loopback VM hosts (unsafe on untrusted networks)")
     lv.add_argument("--max-turns", type=int, default=None, help="maximum interaction turns (default: 60)")
     lv.add_argument("--max-side", type=int, default=None, help="max image side in pixels (default: 1024)")
     lv.add_argument("--quality", type=int, default=None, help="JPEG quality 30-95 (default: 72)")
@@ -775,6 +1232,11 @@ def _build_parser() -> argparse.ArgumentParser:
     lv.add_argument("--wait-change-ms", type=float, default=None, help="optional post-action change wait cap in ms (default: 0)")
     lv.add_argument("--delay", type=float, default=0)
     lv.add_argument("--yes-dangerous", action="store_true")
+
+    va = sub.add_parser("vm-agent", help="run lightweight HTTP screen+input bridge inside a guest VM")
+    va.add_argument("--host", default="127.0.0.1", help="bind host (default: 127.0.0.1; non-loopback requires --token)")
+    va.add_argument("--port", type=int, default=8765, help="bind port (default: 8765)")
+    va.add_argument("--token", default=None, help="bearer auth token (required for non-loopback --host; or set FASTCUA_VM_TOKEN)")
 
     pr = sub.add_parser("probe", help="check macOS script auto-routing for a task or app scriptability")
     pr.add_argument("task", nargs="?", help="optional natural-language task to test deterministic script routing")
@@ -831,14 +1293,14 @@ def dispatch(argv=None, cfg=None, agent=None) -> int:
         return serve()
     cfg = cfg or Config()
     return {
-        "doctor": cmd_doctor, "observe": cmd_observe, "act": cmd_act,
-        "locate": cmd_locate, "run": cmd_run, "live": cmd_live, "probe": cmd_probe,
-        "cdp": cmd_cdp, "report": cmd_report, "bench": cmd_bench,
+        "doctor": cmd_doctor, "session": cmd_session, "observe": cmd_observe, "act": cmd_act,
+        "locate": cmd_locate, "run": cmd_run, "live": cmd_live, "vm-agent": cmd_vm_agent,
+        "probe": cmd_probe, "cdp": cmd_cdp, "report": cmd_report, "bench": cmd_bench,
         "replay": cmd_replay, "skills": cmd_skills,
     }[args.cmd](args, cfg, agent)
 
 
-_DAEMON_CMDS = {"observe", "act", "locate", "run", "live", "replay"}
+_DAEMON_CMDS = {"session", "observe", "act", "locate", "run", "live", "replay"}
 
 
 def main(argv=None) -> int:
@@ -849,40 +1311,128 @@ def main(argv=None) -> int:
     if args.cmd == "mcp":
         from .mcp_server import serve
         return serve()
+    if args.cmd == "session" and (args.no_daemon or os.environ.get("FASTCUA_NO_DAEMON") == "1"):
+        print("■ fastcua session requires the background daemon (omit --no-daemon)")
+        return 1
+    explicit_desktop = getattr(args, "backend", None) == "desktop"
+    active_marker = (
+        None
+        if (args.cmd == "session" or explicit_desktop or args.cmd not in _DAEMON_CMDS)
+        else _read_active_session_marker()
+    )
+    if isinstance(active_marker, dict) and active_marker.get("state") == "disconnected":
+        reason = active_marker.get("reason") or "background session disconnected"
+        print(
+            f"■ background session disconnected or marker corrupted ({reason}); "
+            "refusing local desktop fallback. Run 'fastcua session stop' / 'fastcua session start' "
+            "or pass '--backend desktop' explicitly."
+        )
+        return 1
+    if (
+        isinstance(active_marker, dict)
+        and active_marker.get("state") == "active"
+        and (args.no_daemon or os.environ.get("FASTCUA_NO_DAEMON") == "1")
+    ):
+        print(
+            "■ active background session exists; refusing --no-daemon local desktop fallback. "
+            "Pass '--backend desktop' explicitly or stop the session first."
+        )
+        return 1
+    if active_marker and args.cmd == "live" and not (
+        args.backend in ("cdp", "pid", "vm") or args.url or args.app or args.vm_url
+        or args.vm_name or args.cdp_port is not None
+    ):
+        print("■ active session: use run --realtime to continue, or specify an independent --backend")
+        return 1
+    if args.cmd == "act" and getattr(args, "steps", None) == "-":
+        stdin_data = sys.stdin.read()
+        for idx in range(len(argv)):
+            if argv[idx] == "-" and idx > 0:
+                argv[idx] = stdin_data
+                break
+    elif args.cmd == "run" and getattr(args, "steps", None) == "-":
+        stdin_data = sys.stdin.read()
+        for idx in range(len(argv)):
+            if argv[idx] == "--steps" and idx + 1 < len(argv) and argv[idx + 1] == "-":
+                argv[idx + 1] = stdin_data
+                break
+            if argv[idx] == "--steps=-":
+                argv[idx] = f"--steps={stdin_data}"
+                break
     use_daemon = (
         args.cmd in _DAEMON_CMDS
         and not args.no_daemon
         and os.environ.get("FASTCUA_NO_DAEMON") != "1"
-        and not (args.cmd in ("act", "run") and getattr(args, "steps", None) == "-")
+        and args.cmd != "live"
     )
-    if use_daemon and _ensure_daemon():
-        env = {k: v for k, v in os.environ.items() if k.startswith(("FASTCUA_", "OPENAI_"))}
-        want_mtime = _src_mtime()
-        payload = {"argv": argv, "env": env, "cwd": os.getcwd(), "mtime": want_mtime}
-        for attempt in range(2):
-            try:
-                resp = _rpc("cli", payload, timeout=180.0)
-                if resp.get("stale") and attempt == 0:
-                    time.sleep(0.04)
-                    if _spawn_daemon():
-                        continue
-                    break
-                out = resp.get("out", "")
-                if out:
-                    sys.stdout.write(out)
-                    sys.stdout.flush()
-                return int(resp.get("code", 0))
-            except (ConnectionRefusedError, FileNotFoundError):
-                if attempt == 0:
-                    _sock_path().unlink(missing_ok=True)
-                    if _spawn_daemon():
-                        continue
-                break  # daemon never accepted connection -> safe local fallback
-            except Exception as e:
-                if args.cmd in ("act", "run", "live", "replay"):
-                    print(f"■ daemon RPC failed ({e}); refusing to re-execute side-effecting command '{args.cmd}'")
-                    return 1
-                break  # read-only observe/locate can fall back locally
+    if use_daemon:
+        expected_sid = active_marker.get("session_id") if isinstance(active_marker, dict) else None
+        if not _ensure_daemon():
+            if args.cmd == "session":
+                print("■ fastcua session failed to connect to background daemon")
+                return 1
+            if expected_sid:
+                print("■ active background session cannot be reached (daemon unavailable); refusing local desktop fallback")
+                return 1
+        else:
+            env = {k: v for k, v in os.environ.items() if k.startswith(("FASTCUA_", "OPENAI_"))}
+            want_mtime = _src_mtime()
+            payload: dict = {"argv": argv, "env": env, "cwd": os.getcwd(), "mtime": want_mtime}
+            if ((args.cmd == "session" and args.action == "start")
+                    or args.cmd in ("act", "observe", "run") and
+                    (_has_session_start_flags(args) or getattr(args, "preview", None) is True)):
+                from .preview_owner import caller_pid
+                payload["preview_owner_pid"] = caller_pid()
+            if expected_sid:
+                payload["expected_session_id"] = expected_sid
+            if args.cmd == "session" and getattr(args, "action", None) == "wait-resume":
+                rpc_timeout: float | None = None
+            elif args.cmd in ("act", "observe"):
+                rpc_timeout = 3600.0
+            else:
+                rpc_timeout = 600.0
+            for attempt in range(2):
+                try:
+                    resp = _rpc("cli", payload, timeout=rpc_timeout)
+                    if resp.get("stale") and attempt == 0:
+                        if expected_sid:
+                            print("■ daemon restarted/stale while background session was active; refusing desktop fallback")
+                            return 1
+                        old_pid = _read_daemon_pid()
+                        _stop_existing_daemon()
+                        if _spawn_daemon(exclude_pid=old_pid):
+                            continue
+                        break
+                    out = resp.get("out", "")
+                    if out:
+                        sys.stdout.write(out)
+                        sys.stdout.flush()
+                    return int(resp.get("code", 0))
+                except (ConnectionRefusedError, FileNotFoundError):
+                    if expected_sid:
+                        print("■ background session lost or daemon unreachable; refusing local desktop fallback")
+                        return 1
+                    if attempt == 0:
+                        _sock_path().unlink(missing_ok=True)
+                        if _spawn_daemon():
+                            continue
+                    if args.cmd == "session":
+                        print("■ fastcua session failed to reach background daemon")
+                        return 1
+                    break  # daemon never accepted connection -> safe local fallback
+                except Exception as e:
+                    if expected_sid:
+                        print(f"■ daemon RPC failed ({e}) with active background session; refusing local desktop fallback")
+                        return 1
+                    is_side_effecting = (
+                        args.cmd in ("session", "act", "run", "live", "replay")
+                        or (args.cmd == "observe" and _has_session_start_flags(args))
+                        or (args.cmd == "locate" and (getattr(args, "click", False) or getattr(args, "move", False)))
+                    )
+                    if is_side_effecting:
+                        print(f"■ daemon RPC failed ({e}); refusing to re-execute side-effecting command '{args.cmd}'")
+                        return 1
+                    break  # read-only observe/locate can fall back locally
     return dispatch(argv)
 
 

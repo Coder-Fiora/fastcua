@@ -8,6 +8,21 @@ from fastcua.stability import thumb, wait_change_and_settle
 from fastcua.vlm import parse_point
 
 
+def test_release_version(capsys):
+    import tomllib
+    from pathlib import Path
+    import fastcua
+    from fastcua import cli, mcp_server
+
+    project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    version = tomllib.loads(project.read_text("utf-8"))["project"]["version"]
+    assert fastcua.__version__ == mcp_server.SERVER_INFO["version"] == version
+    with pytest.raises(SystemExit) as result:
+        cli.main(["--version"])
+    assert result.value.code == 0
+    assert capsys.readouterr().out.strip() == f"fastcua {version}"
+
+
 def mkframe(w=400, h=300, ox=100, oy=50, s=2.0, val=0):
     return Frame(np.full((h, w, 3), val, np.uint8), ox, oy, s)
 
@@ -190,6 +205,7 @@ def test_expect_none_skips_capture_and_wait_for_polls(monkeypatch, tmp_path):
     monkeypatch.setattr(agent_mod.ax, "is_trusted", lambda prompt=False: False)
     monkeypatch.setattr(grounding_mod, "capture_active_window", lambda: fake_frontmost()[::-1] and (f0, fake_frontmost()[1]))
     monkeypatch.setattr(grounding_mod.ax, "is_trusted", lambda prompt=False: False)
+    monkeypatch.setattr(grounding_mod.ocr, "recognize", lambda *a, **kw: [])
 
     a = agent_mod.Agent(cfg, verbose=False)
     a.safety.check = lambda: False

@@ -36,5 +36,10 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen || uv sync
 
-      - name: Run unit tests
-        run: uv run pytest tests/test_core.py -v
+      - name: Run full suite without interactive HUD windows
+        run: uv run pytest tests -q --tb=short -ra
+
+      - name: Stress repeated takeovers and target loss
+        env:
+          FASTCUA_STRESS_SECONDS: ${{ github.event_name == 'workflow_dispatch' && '120' || '10' }}
+        run: uv run pytest tests/test_resilience.py -k long_running -q -s --tb=short

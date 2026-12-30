@@ -52,6 +52,9 @@ _OP_ALIASES: dict[str, str] = {
     "wait": "wait",
     "noop": "noop",
     "pass": "noop",
+    "goto": "goto",
+    "nav": "goto",
+    "navigate": "goto",
     "done": "done",
     "finish": "done",
     "fail": "fail",
@@ -96,6 +99,10 @@ class RILAction:
             return f"«scroll!{dy},{dx}»"
         if self.op == "wait":
             return f"«wait!{self.duration:.2f}»"
+        if self.op == "goto":
+            return f'«goto!"{self.text[:80]}"»'
+        if self.op == "invalid":
+            return self.raw or f"«invalid!{self.text[:60]}»"
         if self.op in ("done", "fail") and self.text:
             return f'«{self.op}!"{self.text[:60]}"»'
         return f"«{self.op}!»"
@@ -104,6 +111,22 @@ class RILAction:
 RILEvent = RILAction | RILTypeDelta
 
 _NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
+_STRICT_NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
+def _parse_strict_nums(arg: str, *, min_count: int, max_count: int) -> list[float] | None:
+    s = arg.strip()
+    if not s:
+        return [] if min_count == 0 else None
+    parts = [p.strip() for p in s.split(",")]
+    if not (min_count <= len(parts) <= max_count):
+        return None
+    nums: list[float] = []
+    for p in parts:
+        if not _STRICT_NUM_RE.fullmatch(p):
+            return None
+        nums.append(float(p))
+    return nums
 
 
 def _unescape(s: str) -> str:
@@ -140,23 +163,24 @@ def _strip_quotes(arg: str) -> str:
     return _unescape(s)
 
 
-def parse_command(op_raw: str, arg_raw: str, *, streamed: bool = False, raw: str = "") -> RILAction | None:
-    """Parse a single RIL op + argument payload into a RILAction."""
-    op = _OP_ALIASES.get(op_raw.strip().lower())
+def parse_command(op_raw: str, arg_raw: str, *, streamed: bool = False, raw: str = "") -> RILAction:
+    """Parse a single RIL op + argument payload into a RILAction (returns op='invalid' on malformed input)."""
+    op_clean = op_raw.strip()
+    op = _OP_ALIASES.get(op_clean.lower())
     if op is None:
-        return None
+        return RILAction(op="invalid", text=f"unknown op {op_clean!r}", raw=raw)
     arg = arg_raw.strip()
 
     if op in ("click", "dclick", "tclick", "rclick", "move"):
-        nums = [float(x) for x in _NUM_RE.findall(arg)]
-        if len(nums) < 2:
-            return None
+        nums = _parse_strict_nums(arg, min_count=2, max_count=2)
+        if nums is None:
+            return RILAction(op="invalid", text=f"{op} requires exactly 2 numeric coordinates", raw=raw)
         return RILAction(op=op, coords=(nums[0], nums[1]), raw=raw)
 
     if op == "drag":
-        nums = [float(x) for x in _NUM_RE.findall(arg)]
-        if len(nums) < 4:
-            return None
+        nums = _parse_strict_nums(arg, min_count=4, max_count=5)
+        if nums is None:
+            return RILAction(op="invalid", text="drag requires 4 or 5 numeric arguments", raw=raw)
         dur = max(20.0, min(2000.0, nums[4])) if len(nums) >= 5 else 140.0
         return RILAction(op="drag", coords=(nums[0], nums[1], nums[2], nums[3]), duration=dur, raw=raw)
 
@@ -168,34 +192,42 @@ def parse_command(op_raw: str, arg_raw: str, *, streamed: bool = False, raw: str
         clean = _strip_quotes(arg)
         keys = tuple(k.strip().lower() for k in re.split(r"[+\s,]+", clean) if k.strip())
         if not keys:
-            return None
+            return RILAction(op="invalid", text="key requires at least one key", raw=raw)
         return RILAction(op="key", keys=keys, raw=raw)
 
     if op == "scroll":
-        nums = [float(x) for x in _NUM_RE.findall(arg)]
+        nums = _parse_strict_nums(arg, min_count=1, max_count=4)
+        if nums is None:
+            return RILAction(op="invalid", text="scroll requires 1 to 4 numeric arguments", raw=raw)
         if len(nums) >= 3:
             dy = int(round(nums[2]))
             dx = int(round(nums[3])) if len(nums) >= 4 else 0
             return RILAction(op="scroll", coords=(nums[0], nums[1]), scroll=(dy, dx), raw=raw)
-        if len(nums) >= 1:
-            dy = int(round(nums[0]))
-            dx = int(round(nums[1])) if len(nums) >= 2 else 0
-            return RILAction(op="scroll", scroll=(dy, dx), raw=raw)
-        return None
+        dy = int(round(nums[0]))
+        dx = int(round(nums[1])) if len(nums) >= 2 else 0
+        return RILAction(op="scroll", scroll=(dy, dx), raw=raw)
 
     if op == "wait":
-        nums = [float(x) for x in _NUM_RE.findall(arg)]
+        nums = _parse_strict_nums(arg, min_count=0, max_count=1)
+        if nums is None:
+            return RILAction(op="invalid", text="wait requires 0 or 1 numeric argument", raw=raw)
         dur = max(0.0, min(5.0, nums[0])) if nums else 0.1
         return RILAction(op="wait", duration=dur, raw=raw)
 
     if op == "noop":
         return RILAction(op="noop", raw=raw)
 
+    if op == "goto":
+        txt = _strip_quotes(arg).strip()
+        if not txt:
+            return RILAction(op="invalid", text="goto requires URL", raw=raw)
+        return RILAction(op="goto", text=txt, raw=raw)
+
     if op in ("done", "fail"):
         txt = _strip_quotes(arg) if arg else ""
         return RILAction(op=op, text=txt, raw=raw)
 
-    return None
+    return RILAction(op="invalid", text=f"unsupported op {op_clean!r}", raw=raw)
 
 
 class RILStreamParser:
@@ -239,17 +271,31 @@ class RILStreamParser:
         return events
 
     def finish(self) -> list[RILEvent]:
-        """Flush any unterminated command at end-of-stream (best-effort recovery)."""
+        """Flush any unterminated command at end-of-stream; never execute truncated syntax as valid."""
         events: list[RILEvent] = []
         if self._state == "ARGS" and self._op_buf:
             op_raw = "".join(self._op_buf)
             arg_raw = "".join(self._arg_buf)
-            act = parse_command(op_raw, arg_raw, streamed=False, raw=f"«{op_raw}!{arg_raw}»")
-            if act is not None:
-                events.append(act)
-        elif self._state == "TYPE_ARGS" and self._type_streamed:
+            events.append(
+                RILAction(
+                    op="invalid",
+                    text=f"unterminated RIL command: {op_raw}",
+                    raw=f"«{op_raw}!{arg_raw}",
+                )
+            )
+        elif self._state == "OP" and self._op_buf:
+            op_raw = "".join(self._op_buf)
+            events.append(RILAction(op="invalid", text="unterminated RIL command", raw=f"«{op_raw}"))
+        elif self._state == "TYPE_ARGS":
             txt = "".join(self._type_streamed)
-            events.append(RILAction(op="type", text=txt, streamed=True, raw=f'«type!"{txt}"»'))
+            events.append(
+                RILAction(
+                    op="invalid",
+                    text="unterminated type command",
+                    streamed=bool(self._type_streamed),
+                    raw=f'«type!"{txt}',
+                )
+            )
         self._reset_cmd()
         return events
 
@@ -270,8 +316,18 @@ class RILStreamParser:
                 self._pending_open = True
             return
 
+        if self._state != "IDLE" and not self._type_in_str and self._ascii_delim and ch == "»":
+            events.append(RILAction(op="invalid", streamed=bool(self._type_streamed),
+                                    text="mismatched RIL closing delimiter"))
+            self._reset_cmd()
+            return
         if self._state == "OP":
+            if self._pending_close and ch != ">":
+                events.append(RILAction(op="invalid", text="invalid command name"))
+                self._reset_cmd()
+                return
             if ch == "«":
+                events.append(RILAction(op="invalid", text="nested RIL command"))
                 self._op_buf.clear()
                 self._ascii_delim = False
                 self._pending_close = False
@@ -303,9 +359,8 @@ class RILStreamParser:
                     return
                 self._pending_close = True
                 return
-            if self._pending_close:
-                self._pending_close = False
             if len(self._op_buf) > 24 or ch in ("\n", "\r"):
+                events.append(RILAction(op="invalid", text="invalid command name"))
                 self._reset_cmd()
                 return
             self._op_buf.append(ch)
@@ -318,9 +373,17 @@ class RILStreamParser:
                     self._type_in_str = True
                     return
                 if ch == "»":
-                    # Empty «type!»
+                    events.append(RILAction(op="invalid", text="type requires text", raw="«type!»"))
                     self._reset_cmd()
                     return
+                if self._ascii_delim and ch == ">":
+                    if self._pending_close:
+                        events.append(RILAction(op="invalid", text="type requires text", raw="<<type!>>"))
+                        self._reset_cmd()
+                        return
+                    self._pending_close = True
+                    return
+                self._pending_close = False
                 if ch.isspace():
                     return
                 # Unquoted type payload: fall back to ARGS mode
@@ -360,7 +423,10 @@ class RILStreamParser:
                     return
                 self._pending_close = True
                 return
-            self._pending_close = False
+            if not ch.isspace() or self._pending_close:
+                events.append(RILAction(op="invalid", streamed=bool(self._type_streamed),
+                                        text="unexpected data after quoted text"))
+                self._reset_cmd()
             return
 
         if self._state == "ARGS":
@@ -413,7 +479,7 @@ def to_screen_xy(x: float, y: float, frame: Frame, coord_mode: str = "rel1000") 
     return frame.rel1000_to_screen(x, y)
 
 
-def build_ril_system_prompt(coord_mode: str = "rel1000") -> str:
+def build_ril_system_prompt(coord_mode: str = "rel1000", *, allow_goto: bool = False) -> str:
     """Ultra-terse system prompt for zero-thought, low-latency pure-vision RIL control."""
     if coord_mode == "abs":
         coord_spec = "Coordinates (x,y) are exact image pixels (0,0 = top-left)."
@@ -421,15 +487,22 @@ def build_ril_system_prompt(coord_mode: str = "rel1000") -> str:
         coord_spec = "Coordinates (x,y) are normalized floats 0.0-1.0 (0,0 = top-left)."
     else:
         coord_spec = "Coordinates (x,y) are integers normalized to 0-1000 (0,0 = top-left, 1000,1000 = bottom-right)."
+    goto_cmd = ' «goto!"url"»' if allow_goto else ""
+    goto_rule = (
+        "\n- To open or change URLs in this isolated browser, ALWAYS use «goto!\"https://...\"» (do NOT press Cmd+L)."
+        if allow_goto
+        else ""
+    )
     return (
         "You are a real-time macOS computer-use agent. Act IMMEDIATELY with ZERO prose or explanation.\n"
         "Output ONLY one or more compact RIL commands:\n"
         "  «click!x,y» «dclick!x,y» «rclick!x,y» «move!x,y» «drag!x1,y1,x2,y2»\n"
-        '  «type!"text"» «key!cmd+l» «scroll!x,y,-5» «wait!0.1» «noop!» «done!» «fail!"reason"»\n'
+        f'  «type!"text"» «key!cmd+l» «scroll!x,y,-5» «wait!0.1»{goto_cmd} «noop!» «done!» «fail!"reason"»\n'
         f"{coord_spec}\n"
         "Rules:\n"
         "- No thoughts, no markdown, no JSON — output ONLY «...» commands.\n"
         "- Each turn includes dt=<ms>ms since your last action. If dt is small and the app/game is still updating, output «noop!» instead of blindly repeating clicks.\n"
-        "- Emit multiple commands back-to-back only when certain (e.g. «click!500,300»«type!\"hello\"»«key!return»).\n"
+        "- Emit multiple commands back-to-back only when certain (e.g. «click!500,300»«type!\"hello\"»«key!return»)."
+        f"{goto_rule}\n"
         "- Output «done!» as soon as the goal is achieved."
     )

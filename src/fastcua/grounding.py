@@ -38,12 +38,29 @@ class Hit:
 class Perception:
     """One observation of the active window, with lazily/prefetched AX + OCR and optional lazy frame capture."""
 
-    def __init__(self, cfg: Config, frame: Frame | None = None, info: dict | None = None, *, capture_frame: bool = True):
+    def __init__(
+        self,
+        cfg: Config,
+        frame: Frame | None = None,
+        info: dict | None = None,
+        *,
+        capture_frame: bool = True,
+        capture_fn=None,
+        ax_fn=None,
+        text_fn=None,
+    ):
         self.cfg = cfg
         self.created_at = time.monotonic()
         self._frame: Frame | None = frame
+        self._capture_fn = capture_fn
+        self._ax_fn = ax_fn
+        self._text_fn = text_fn
+        self._page_text: str | None = None
         if frame is None:
-            if capture_frame or capture_active_window is not _ORIG_CAPTURE_ACTIVE_WINDOW:
+            if capture_fn is not None:
+                self._frame, info = capture_fn()
+                info = dict(info or {})
+            elif capture_frame or capture_active_window is not _ORIG_CAPTURE_ACTIVE_WINDOW:
                 self._frame, info = capture_active_window()
             else:
                 rect, info = frontmost_window()
@@ -61,12 +78,21 @@ class Perception:
         self.timings: dict[str, float] = {}
 
     @property
+    def has_custom_ax(self) -> bool:
+        return self._ax_fn is not None
+
+    @property
     def has_frame(self) -> bool:
         return self._frame is not None
 
     @property
     def frame(self) -> Frame:
         if self._frame is None:
+            if self._capture_fn is not None:
+                self._frame, info = self._capture_fn()
+                if info:
+                    self.info.update(info)
+                return self._frame
             wr = self.info.get("window_rect")
             if isinstance(wr, Rect):
                 self._frame = capture(wr)
@@ -100,17 +126,20 @@ class Perception:
         if self._ax is None:
             def run():
                 t = time.monotonic()
-                if not ax.is_trusted():
-                    return []
-                pid = self.info.get("pid") or ax.frontmost_pid()
-                nodes = ax.snapshot(
-                    pid,
-                    include_menubar=False,
-                    bundle=self.info.get("bundle", ""),
-                    use_native=self.cfg.use_native,
-                    max_nodes=self.cfg.ax_max_nodes,
-                    time_budget_s=self.cfg.ax_time_budget_s,
-                )
+                if self._ax_fn is not None:
+                    nodes = self._ax_fn()
+                else:
+                    if not ax.is_trusted():
+                        return []
+                    pid = self.info.get("pid") or ax.frontmost_pid()
+                    nodes = ax.snapshot(
+                        pid,
+                        include_menubar=False,
+                        bundle=self.info.get("bundle", ""),
+                        use_native=self.cfg.use_native,
+                        max_nodes=self.cfg.ax_max_nodes,
+                        time_budget_s=self.cfg.ax_time_budget_s,
+                    )
                 self.timings["ax_ms"] = (time.monotonic() - t) * 1000
                 return nodes
             self._ax = _perc_pool.submit(run)
@@ -151,10 +180,21 @@ class Perception:
         title = self.info.get("window_title", "")
         if title and q in "".join(title.lower().split()):
             return True
+        url = self.info.get("url", "")
+        if url and q in "".join(url.lower().split()):
+            return True
         for n in self.ax_nodes():
             for s in (n.title, n.desc, n.placeholder, n.value):
                 if s and q in "".join(s.lower().split()):
                     return True
+        if self._text_fn is not None:
+            if self._page_text is None:
+                try:
+                    self._page_text = self._text_fn() or ""
+                except Exception:
+                    self._page_text = ""
+            if self._page_text and q in "".join(self._page_text.lower().split()):
+                return True
         if not allow_ocr:
             return False
         need_acc = self.cfg.ocr_accurate or not text.isascii()
@@ -166,7 +206,7 @@ class Perception:
         if cached is None:
             cached = ax.som_candidates(
                 self.ax_nodes(), clip=self.screen_rect, include_labeled=include_labeled, limit=limit,
-            ) if ax.is_trusted() else []
+            ) if (self.has_custom_ax or ax.is_trusted()) else []
             setattr(self, slot, cached)
         self._last_som_include_labeled = include_labeled
         return cached
@@ -221,7 +261,7 @@ class Grounder:
         if not near_text:
             return None
         vis = p.screen_rect
-        if ax.is_trusted():
+        if p.has_custom_ax or ax.is_trusted():
             res = ax.find(near_text, p.ax_nodes(), visible=vis)
             if res and res[0][1].rect is not None:
                 return res[0][1].rect.center
@@ -248,17 +288,17 @@ class Grounder:
 
     def _ax_locate(self, step: Step, p: Perception, roi: Rect | None = None,
                    near_pt: tuple[float, float] | None = None) -> Hit | None:
-        if not step.label or not ax.is_trusted():
+        if not step.label or (not p.has_custom_ax and not ax.is_trusted()):
             return None
         vis = roi or p.screen_rect
         nodes = p.ax_nodes()
         res = ax.find(step.label, nodes, step.role, visible=vis, near=near_pt)
-        if not res and roi is None:
+        if not res and roi is None and not p.has_custom_ax:
             # Open context/popup menus may sit slightly outside the main window rect.
             menu_nodes = [n for n in nodes if n.role == "AXMenuItem"]
             if menu_nodes:
                 res = ax.find(step.label, menu_nodes, step.role, near=near_pt)
-        if not res and roi is None and step.role == "menuitem":
+        if not res and roi is None and step.role == "menuitem" and not p.has_custom_ax:
             pid = p.info.get("pid") or ax.frontmost_pid()
             res = ax.find(
                 step.label,
@@ -297,7 +337,7 @@ class Grounder:
         sc, r, text = res[pick]
         # When an explicit AX role is requested (e.g. button/textfield), cap OCR score below
         # immediate short-circuit threshold (0.85) so AX gets a chance to beat plain text hits.
-        if step.role and ax.is_trusted():
+        if step.role and (p.has_custom_ax or ax.is_trusted()):
             sc = min(sc, 0.82)
         return Hit(r.cx, r.cy, "ocr", sc, r, detail=text)
 
@@ -314,7 +354,7 @@ class Grounder:
             except ValueError:
                 work = p.frame
         ax_list: list[ax.AXNode] | None = None
-        if ax.is_trusted() and (p._ax is not None or p.info.get("pid")):
+        if (p.has_custom_ax or ax.is_trusted()) and (p.has_custom_ax or p._ax is not None or p.info.get("pid")):
             ax_list = p.ax_nodes()
         res = vlm.ground_with_zoom(
             self.cfg.grounder,
@@ -367,7 +407,7 @@ class Grounder:
         pending: set[Future] = set()
         hits: list[Hit] = []
         need_acc = bool(text_label and (self.cfg.ocr_accurate or not text_label.isascii()))
-        ax_trusted = ax.is_trusted()
+        ax_trusted = p.has_custom_ax or ax.is_trusted()
         ocr_started = False
 
         def start_ocr():

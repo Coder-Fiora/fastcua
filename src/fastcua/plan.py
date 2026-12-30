@@ -19,7 +19,7 @@ from .geometry import Frame
 
 ACTIONS = {
     "click", "double_click", "triple_click", "right_click",
-    "move", "drag", "type", "hotkey", "scroll", "open_app", "wait", "wait_for", "shell", "applescript", "cdp",
+    "move", "drag", "type", "hotkey", "scroll", "open_app", "goto", "wait", "wait_for", "shell", "applescript", "cdp",
 }
 
 
@@ -105,6 +105,8 @@ class Step:
             parts.append(f"near={self.near!r}")
         if self.index is not None:
             parts.append(f"#{self.index}")
+        if self.url:
+            parts.append(self.url[:80])
         if self.text:
             parts.append(repr(self.text[:60]))
         if self.keys:
@@ -127,6 +129,10 @@ class Step:
         known = {k: d2[k] for k in cls.__dataclass_fields__ if k in d2 and d2[k] is not None}
         st = cls(**known)
         st.action = st.action.lower().strip()
+        if st.action == "navigate":
+            st.action = "goto"
+        if st.action == "goto" and not st.url and st.text:
+            st.url = st.text
         if isinstance(st.keys, str):
             st.keys = [k for k in re.split(r"[+\s]+", st.keys) if k]
         if st.action == "scroll" and (d.get("scroll_x") is not None or d.get("dx") is not None):

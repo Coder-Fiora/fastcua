@@ -1,4 +1,4 @@
-# fastcua — Model-Agnostic Tiered Computer Use Engine (macOS)
+# fastcua 2.0 — Model-Agnostic Tiered Computer Use Engine (macOS)
 
 **English** | [简体中文](README_ZH.md) · [MIT License](LICENSE) · Python 3.12+ · macOS
 
@@ -21,6 +21,7 @@ Every step follows a deterministic loop: **Safety check -> Script route / Ground
 ```bash
 cd fastcua
 uv sync
+uv run fastcua --version
 uv run fastcua doctor --prompt     # Check permissions, display scaling, and perception latency
 ```
 
@@ -34,7 +35,7 @@ Grant the following macOS permissions to the **terminal running fastcua** (Termi
 
 ### 1. Multimodal MCP Server (Zero-Code Integration for Any MCP Host)
 
-`fastcua mcp` exposes `fastcua_observe`, `fastcua_act`, `fastcua_replay`, `fastcua_locate`, `fastcua_probe`, `fastcua_skills`, and `fastcua_run` over stdio. Screenshot tools return **inline MCP `image` blocks alongside AX/diff text and live app scripting hints**, so Claude Desktop, Cursor, Gemini CLI, OpenCode, or custom MCP hosts can see and operate the desktop immediately without setting `FASTCUA_PLANNER_MODEL` (see [`examples/mcp_claude_desktop.json`](examples/mcp_claude_desktop.json)):
+`fastcua mcp` exposes `fastcua_session`, `fastcua_cdp`, `fastcua_observe`, `fastcua_act`, `fastcua_replay`, `fastcua_locate`, `fastcua_probe`, `fastcua_skills`, and `fastcua_run` over stdio. Screenshot tools return **inline MCP `image` blocks alongside AX/diff text and live app scripting hints**, so Claude Desktop, Cursor, Gemini CLI, OpenCode, or custom MCP hosts can see and operate the desktop immediately without setting `FASTCUA_PLANNER_MODEL` (see [`examples/mcp_claude_desktop.json`](examples/mcp_claude_desktop.json)):
 
 ```json
 {
@@ -135,7 +136,39 @@ uv run fastcua skills list | clear | rm <key>
 - **Run logs & replay**: Every run logs tier routing, grounding sources, and per-step timings to `~/.fastcua/runs/<timestamp>/steps.jsonl`; render an interactive timeline with `fastcua report`.
 - **Platform backends**: Backend abstractions live under `src/fastcua/backends/` (`MacOSBackend` + `WindowsBackend` PowerShell/Win32 adapter).
 
+### Live preview
+
+The preview in `session`, MCP, `live` and `run --realtime` runs independently of model requests. Chrome streams thumbnails of the bound tab and falls back to capturing that same tab if streaming is unavailable. VM mode requests JPEGs from the guest. PID mode captures the bound window. Static scenes refresh less often. Preview frames stay out of model requests.
+
+On macOS, the preview opens by default and resizes to fit the full frame without taking keyboard focus. Hover over it and click **接管操作** to pause automation and bring the target window forward where supported. Click **继续自动** to resume. The close button stops the task.
+
+FastCUA tracks the agy process that opened the preview or the interactive shell in a regular terminal. When the caller exits, the preview closes and the background session stays available. Use `fastcua observe --preview` to show it again or `fastcua session stop` to end the session.
+
+Set `FASTCUA_PREVIEW_FPS` before starting a session or MCP server to adjust the target frame rate (1–30, default 30). Actual rates depend on the page, device and network. Try `FASTCUA_PREVIEW_FPS=10` over a slow VM connection or use `--no-preview` to disable the window.
+
+### Select a window
+
+List windows of an already running application. Substitute a returned `window_id` for 123.
+
+```sh
+fastcua session windows --app Calculator
+fastcua observe --app Calculator --window-id 123
+fastcua session status
+```
+
+Use `--app` and `--window-id` with `session start`, `observe`, `act` or `live`. In MCP, use the `windows` action of `fastcua_session`, then pass `app` and an integer `window_id` to start, observe or act. Pinning requires a running application and excludes virtual displays. An occluded window can be observed, but PID input requires it to be the front window of that application. List windows again after closing the target.
+
+### Diagnostics and recovery
+
+`session status` reports process liveness in `preview`. Inside `preview_stats`, `fps` counts frames sent to the HUD in the last second (zero is normal for a static image), `capture_ms` measures the last successful capture in milliseconds, and `last_error`, `last_exit` and `restarts` describe recovery. The session also reports PID `window_id`, `capture_ms`, `capture_error` and the last `resume_error`.
+
+Unexpected exits trigger at most two restarts per preview, after 0.2 and 0.8 seconds. Use `fastcua observe --preview` to retry after a failed recovery. A user close stops the task. Owner exit closes only the preview. Failed resume keeps the session paused and monitors target loss.
+
+Run `uv run pytest tests` for routine checks. Set `FASTCUA_TEST_HUD=1` for real windows in an interactive macOS login and keep the foreground application unchanged. Set `FASTCUA_STRESS_SECONDS=120` for a two-minute takeover and disconnect test.
+
 ## Safety Brakes & Guardrails
+
+On macOS, fastcua launches isolated Chromium instances with `--use-mock-keychain` to avoid login Keychain prompts. Avoid saving passwords in these automation profiles. Newly launched managed browsers use `~/.fastcua/chrome-profile-mock`, leaving the old `chrome-profile` intact. You may need to sign in again. Attaching to a running browser leaves its launch settings unchanged.
 
 See [`SECURITY.md`](SECURITY.md) for the full threat model and permission boundaries:
 
@@ -145,6 +178,13 @@ See [`SECURITY.md`](SECURITY.md) for the full threat model and permission bounda
 - **Dangerous action confirmation**: Destructive GUI actions (delete, send, pay, submit), dangerous AppleScript (emptying Trash, privilege escalation), risky CDP calls (reading cookies/storage, `javascript:` navigation), and dangerous shell commands (`rm -rf`, `sudo`, `curl | sh`) require explicit confirmation (override with `--yes-dangerous`). `do shell script` inside AppleScript is blocked by default unless `--allow-shell` is enabled.
 
 ## Changelog
+
+### 2.0.0 · 2026-12-30 · Background sessions and manual takeover
+
+- Use the CLI or MCP to connect to a macOS window, an isolated Chromium tab or a VM. List running windows with `session windows --app` and pin one with `--window-id`.
+- Watch a live preview without moving keyboard focus. Take over to make a change, then resume automation in the same session.
+- Hidden or minimized windows expose only read-only Accessibility data when ownership can be verified. Observe again after restoring the window to enable input. An unexpected disconnect blocks automatic desktop fallback.
+- Check capture latency, preview frame rate and recovery details with `fastcua session status`. The preview retries up to twice after an unexpected exit.
 
 ### 2026-12-29 — Pure-Vision High-Frequency Realtime Mode (`fastcua live`)
 - **Compact RIL & Live Streaming (`src/fastcua/ril.py`, `src/fastcua/vlm.py`)**: Added Real-time Interaction Language (`«click!x,y»`, `«drag!...»`, `«type!"..."»`, `«key!...»`, `«scroll!...»`, `«noop!»`, `«done!»`) shrinking per-click output from ~50–80 JSON tokens to ~6–9 tokens, paired with persistent keep-alive SSE streaming (`vlm.chat_stream`) and live character-by-character typing (routing `\n`/`\t` to real Return/Tab keys).

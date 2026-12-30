@@ -1,6 +1,7 @@
 """Safety brakes: failsafe corner, kill hotkey, pause on user input, dangerous-action confirmation."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import re
 import threading
 import time
@@ -68,6 +69,9 @@ class Safety:
         self.confirm_fn = confirm_fn or self._tty_confirm
         self._last_inject = 0.0
         self._killed = threading.Event()
+        self._stop_lock = threading.Lock()
+        self._request = threading.local()
+        self.stop_epoch = 0
         self._listener = None
 
     # called by Input on every injected event
@@ -75,11 +79,35 @@ class Safety:
         self._last_inject = time.monotonic()
 
     def kill(self) -> None:
-        self._killed.set()
+        with self._stop_lock:
+            self.stop_epoch += 1
+            self._killed.set()
+
+    @contextmanager
+    def request(self, epoch: int):
+        """Do not let setup/reset rearm an RPC cancelled while it was in flight."""
+        self._request.epoch = epoch
+        try:
+            self.check_cancelled()
+            yield
+        finally:
+            del self._request.epoch
+
+    def check_cancelled(self) -> None:
+        if getattr(self._request, "epoch", self.stop_epoch) != self.stop_epoch:
+            raise Aborted("request cancelled by stop")
+
+    def reset(self) -> None:
+        with self._stop_lock:
+            self.check_cancelled()
+            self._killed.clear()
 
     def start_hotkey(self, combo: str = "<ctrl>+<alt>+<cmd>+k") -> bool:
         """Global kill hotkey (needs Input Monitoring permission; silently skipped otherwise)."""
         try:
+            preflight = getattr(Q, "CGPreflightListenEventAccess", None)
+            if callable(preflight) and not preflight():
+                return False
             from pynput import keyboard
             self._listener = keyboard.GlobalHotKeys({combo: self.kill})
             self._listener.daemon = True
@@ -112,6 +140,7 @@ class Safety:
 
     def check(self) -> bool:
         """Call before every action. Returns True if we paused for user input."""
+        self.check_cancelled()
         if self._killed.is_set():
             raise Aborted("kill hotkey pressed")
         if self.failsafe_corner:
