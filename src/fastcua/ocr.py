@@ -92,7 +92,8 @@ def recognize(
     req = Vision.VNRecognizeTextRequest.alloc().init()
     req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate if accurate
                              else Vision.VNRequestTextRecognitionLevelFast)
-    req.setUsesLanguageCorrection_(False)
+    use_lc = any(str(lang).lower().startswith("zh") for lang in (languages or ()))
+    req.setUsesLanguageCorrection_(use_lc)
     req.setRecognitionLanguages_(list(languages))
     mth = min_text_height
     if mth is None and frame.height >= 400:
@@ -117,6 +118,27 @@ def recognize(
 
 def _norm(s: str) -> str:
     return "".join(s.lower().split())
+
+
+def _has_cjk(s: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in s)
+
+
+def _cjk_fuzzy_hit(q: str, t: str) -> bool:
+    """Allow 1-char substitution tolerance for CJK queries of length >= 3 (e.g. 待处理 vs 忌处理)."""
+    n = len(q)
+    if n < 3 or not _has_cjk(q) or len(t) < n:
+        return False
+    for i in range(len(t) - n + 1):
+        mismatches = 0
+        for a, b in zip(q, t[i:i + n]):
+            if a != b:
+                mismatches += 1
+                if mismatches > 1:
+                    break
+        if mismatches <= 1:
+            return True
+    return False
 
 
 def find(
@@ -149,6 +171,12 @@ def find(
             res.append(((0.88 if boundary or cjk else 0.65) * cf, r, ln.text))
         elif q in t:
             res.append((0.6 * cf, ln.rect, ln.text))
+    if not res and len(q) >= 3 and _has_cjk(q):
+        for ln in lines:
+            t = _norm(ln.text)
+            if t and _cjk_fuzzy_hit(q, t):
+                cf = 0.85 + 0.15 * ln.conf
+                res.append((0.72 * cf, ln.rect, ln.text))
     if near is not None:
         nx, ny = near
         res.sort(key=lambda x: (-round(x[0], 1), (x[1].cx - nx) ** 2 + (x[1].cy - ny) ** 2))
@@ -159,7 +187,13 @@ def find(
 
 def contains_text(lines: list[OCRLine], text: str) -> bool:
     q = _norm(text)
-    return any(q in _norm(l.text) for l in lines) if q else False
+    if not q:
+        return False
+    if any(q in _norm(l.text) for l in lines):
+        return True
+    if len(q) >= 3 and _has_cjk(q):
+        return any(_cjk_fuzzy_hit(q, _norm(l.text)) for l in lines)
+    return False
 
 
 def summarize(lines: list[OCRLine], limit: int = 80) -> str:

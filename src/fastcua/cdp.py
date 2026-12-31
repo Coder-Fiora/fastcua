@@ -329,9 +329,11 @@ def run_cdp(
     op_low = (op or "dom").strip().lower()
     found_port, tabs = discover_tabs(port=port, timeout_s=min(timeout_s, 2.0))
     if found_port is None:
+        target_desc = f"127.0.0.1:{int(port)}" if port else "127.0.0.1:9222/9229"
+        hint_port = int(port) if port else 9222
         return False, (
-            "No local Chromium CDP port found on 127.0.0.1:9222/9229. "
-            "Launch Chrome with `--remote-debugging-port=9222` to enable CDP."
+            f"No local Chromium CDP port found on {target_desc}. "
+            f"Launch Chrome with `--remote-debugging-port={hint_port}` to enable CDP."
         )
     if op_low == "tabs":
         summary = [{"index": i, "title": t.get("title", ""), "url": t.get("url", "")} for i, t in enumerate(tabs)]

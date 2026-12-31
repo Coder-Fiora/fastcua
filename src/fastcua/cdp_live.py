@@ -1495,12 +1495,20 @@ class CDPLiveSession:
                 return False
         pinned_tid = self.target_id or self._active_target_id or self._created_target_id
         if self.port and pinned_tid:
-            try:
-                found_port, tabs = discover_tabs(port=self.port, timeout_s=0.4)
-                if found_port is None or self._pick_active_tab(tabs, target_id=pinned_tid) is None:
+            for attempt in range(2):
+                try:
+                    found_port, tabs = discover_tabs(port=self.port, timeout_s=0.4)
+                except Exception:
+                    if attempt == 0:
+                        time.sleep(0.1)
+                        continue
                     return False
-            except Exception:
-                return False
+                if found_port is None:
+                    if attempt == 0:
+                        time.sleep(0.1)
+                        continue
+                    return False
+                return self._pick_active_tab(tabs, target_id=pinned_tid) is not None
         return True
 
     def has_live_window(self) -> bool:

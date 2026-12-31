@@ -209,6 +209,10 @@ def focused_rect() -> tuple[Rect | None, str]:
 
 
 def _node_and_children(el, depth: int) -> tuple[AXNode, Any]:
+    try:
+        AS.AXUIElementSetMessagingTimeout(el, 0.15)
+    except Exception:
+        pass
     err, vals = AS.AXUIElementCopyMultipleAttributeValues(el, _BATCH_ATTRS, 0, None)
     if err != 0 or not vals or len(vals) < len(_BATCH_ATTRS):
         role = _s(_attr(el, "AXRole"))
@@ -529,6 +533,63 @@ def focus(node_or_el) -> bool:
         lib = load_native()
         return bool(lib and lib.fc_ax_focus(el.gen, el.idx) == 0)
     return AS.AXUIElementSetAttributeValue(el, "AXFocused", True) == 0
+
+
+def press_menu_shortcut(pid: int, keys: Sequence[str], *, time_budget_s: float = 0.35) -> bool:
+    """Trigger a Cmd-based menu shortcut (e.g. cmd+a, cmd+s) directly via AXMenuBar without foreground focus."""
+    if not pid or not keys:
+        return False
+    cleaned = [str(k).strip().lower() for k in keys if str(k).strip()]
+    if not cleaned:
+        return False
+    has_cmd = False
+    want_mods = 0
+    main_keys: list[str] = []
+    for k in cleaned:
+        if k in ("cmd", "command", "meta"):
+            has_cmd = True
+        elif k == "shift":
+            want_mods |= 1
+        elif k in ("opt", "option", "alt"):
+            want_mods |= 2
+        elif k in ("ctrl", "control"):
+            want_mods |= 4
+        else:
+            main_keys.append(k)
+    if not has_cmd or len(main_keys) != 1 or len(main_keys[0]) != 1:
+        return False
+    target_char = main_keys[0].upper()
+    try:
+        app = app_element(int(pid))
+        menubar = _attr(app, "AXMenuBar")
+        if menubar is None or _is_ax_error(menubar):
+            return False
+        t0 = time.monotonic()
+        queue: deque[tuple[Any, int]] = deque([(menubar, 0)])
+        visited = 0
+        while queue and visited < 600 and (time.monotonic() - t0) < time_budget_s:
+            el, depth = queue.popleft()
+            visited += 1
+            try:
+                AS.AXUIElementSetMessagingTimeout(el, 0.15)
+            except Exception:
+                pass
+            cmd_char = _s(_attr(el, "AXMenuItemCmdChar")).upper()
+            if cmd_char == target_char:
+                mods_raw = _attr(el, "AXMenuItemCmdModifiers")
+                mods = 0 if (mods_raw is None or _is_ax_error(mods_raw)) else int(mods_raw)
+                en_raw = _attr(el, "AXEnabled")
+                enabled = True if (en_raw is None or _is_ax_error(en_raw)) else bool(en_raw)
+                if enabled and (mods & 0x0F) == want_mods:
+                    return AS.AXUIElementPerformAction(el, "AXPress") == 0
+            if depth < 4:
+                kids = _attr(el, "AXChildren")
+                if _is_seq(kids):
+                    for child in kids[:120]:
+                        queue.append((child, depth + 1))
+    except Exception:
+        return False
+    return False
 
 
 _INTERNAL_IMG_MARKERS = ("ImageView", "ShadowView", "_shadowImageView")

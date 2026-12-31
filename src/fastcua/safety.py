@@ -14,10 +14,10 @@ class Aborted(Exception):
 
 
 DANGEROUS = re.compile(
-    r"(?:删除|移除|清空|发送|支付|付款|购买|下单|提交|转账|确认付款|注销|格式化|卸载|"
+    r"(?:删除|移除|清空|发送|支付|付款|购买|下单|提交(?:订单|支付|付款|转账|申请|结算)|转账|确认付款|注销|格式化|卸载|"
     r"(?:拖[动到至]?|移[动到至]?|扔[到进]?|放入)废纸篓)|"
     r"\b(?:delete|deleted|remove|removed|erase|destroy|send|sending|pay|paying|payment|"
-    r"purchase|buy|checkout|submit|transfer|uninstall|empty\s+trash|move\s+to\s+trash|"
+    r"purchase|buy|checkout|submit\s+(?:order|payment|transfer|purchase|checkout|application)|transfer|uninstall|empty\s+trash|move\s+to\s+trash|"
     r"factory\s+reset|reset\s+(?:(?:all|to)\s+)?factory(?:\s+settings)?|"
     r"format\s+(?:disk|drive|partition|volume|usb|sd|card)|quick\s+format|erase\s+and\s+format|"
     r"wipe\s+(?:disk|drive|data|all|device)|rm\s+-[a-z]*[rf][a-z]*)\b",

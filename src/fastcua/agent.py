@@ -640,6 +640,8 @@ class Agent:
                         if reload_url and reload_url != "about:blank":
                             self._assert_pinned_bg_session(self.bg_session, reset_rev)
                             self.bg_session.navigate(reload_url, force_reload=True)
+                    elif default_to_cdp and explicit_url and explicit_url != "about:blank":
+                        self.bg_session.navigate(explicit_url, force_reload=True)
                     elif eff_url and normalize_page_url(eff_url) != normalize_page_url(cur_url):
                         self.bg_session.navigate(eff_url)
                 self.safety.reset()
@@ -702,7 +704,7 @@ class Agent:
             preview=preview,
             on_user_stop=self._on_bg_user_stop,
             default_to_cdp=default_to_cdp,
-            force_reload=bool(reset),
+            force_reload=bool(reset or (default_to_cdp and bool((url or "").strip()))),
         )
         try:
             if getattr(sess, "stopped_by_user", False):
@@ -967,12 +969,15 @@ class Agent:
         ax_on: bool = True,
         skip_initial: bool = False,
         ax_fast_first: bool = False,
+        explicit_timeout: bool = False,
     ) -> tuple[bool, Perception]:
         from . import ocr
         t0 = time.monotonic()
         deadline = t0 + max(0.05, min(timeout_s, 30.0))
         prev_ocr_t = thumb(initial.frame) if (skip_initial and initial is not None and initial.has_frame) else None
         last_ocr_found = False
+        checked_ocr = False
+        static_since: float | None = None
         cur = None if skip_initial else initial
         if skip_initial:
             time.sleep(0.02 if ax_fast_first else 0.06)
@@ -1018,12 +1023,29 @@ class Agent:
                     need_acc = self.cfg.ocr_accurate or not val.isascii()
                     last_ocr_found = ocr.contains_text(cur.ocr_lines(accurate=need_acc), val)
                     prev_ocr_t = cur_t
+                    checked_ocr = True
+                    static_since = time.monotonic()
+                elif static_since is None:
+                    static_since = time.monotonic()
                 found = last_ocr_found
             if (found if appear else not found):
                 if bg is not None and cur.has_frame:
                     bg.push_preview(cur.frame, status=f"ready ({val[:20]})")
                 return True, cur
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if (
+                not explicit_timeout
+                and appear
+                and checked_ocr
+                and not last_ocr_found
+                and static_since is not None
+                and (now - static_since) >= 0.4
+                and (now - t0) >= 0.35
+            ):
+                if bg is not None and cur.has_frame:
+                    bg.push_preview(cur.frame, status=f"mismatch ({val[:20]})")
+                return False, cur
+            if now >= deadline:
                 if bg is not None and cur.has_frame:
                     bg.push_preview(cur.frame, status=f"timeout ({val[:20]})")
                 return False, cur
@@ -1199,6 +1221,7 @@ class Agent:
                 timeout_s = _safe_float(exp.get("timeout_s"), default_to, 0.05, 30.0)
                 ok_goto, after = self._poll_for_text(
                     val, appear, timeout_s, ax_on=(prefetch_next or True), ax_fast_first=True,
+                    explicit_timeout=(exp.get("timeout_s") is not None),
                 )
                 if ok_goto and prefetch_ocr:
                     after.ocr_future(accurate=ocr_accurate)
@@ -1403,7 +1426,7 @@ class Agent:
                 appear = exp_type != "text_disappears"
                 timeout_s = _safe_float(exp.get("timeout_s") or step.text, 5.0, 0.05, 30.0)
                 if val:
-                    ok, after = self._poll_for_text(val, appear, timeout_s, ax_on=(prefetch_next or True), ax_fast_first=True)
+                    ok, after = self._poll_for_text(val, appear, timeout_s, ax_on=(prefetch_next or True), ax_fast_first=True, explicit_timeout=True)
                     why = "verified" if ok else f"timeout waiting for {val!r}"
                 else:
                     after = self.observe(fresh=True, ax_on=prefetch_next, ocr_on=prefetch_ocr, ocr_accurate=ocr_accurate)
@@ -1490,6 +1513,7 @@ class Agent:
                     val, appear, timeout_s,
                     ax_on=(prefetch_next or True),
                     ax_fast_first=True,
+                    explicit_timeout=(exp.get("timeout_s") is not None),
                 )
                 if ok and prefetch_ocr:
                     after.ocr_future(accurate=ocr_accurate)
@@ -1597,7 +1621,8 @@ class Agent:
 
         if a in ("click", "double_click", "triple_click", "right_click"):
             n = hit.node if hit else None
-            if (not in_bg and a == "click" and self.cfg.prefer_ax_actions and n is not None
+            allow_ax_press = (not in_bg) or (sess is not None and sess.backend == "pid")
+            if (allow_ax_press and a == "click" and self.cfg.prefer_ax_actions and n is not None
                     and n.role in PRESSABLE and "AXPress" in ax.actions_of(n)):
                 _guard_input()
                 if not ax.press(n):
@@ -1623,9 +1648,10 @@ class Agent:
             return "drag", None
         if a == "type":
             text = step.text or ""
+            allow_ax_val = (not in_bg) or (sess is not None and sess.backend == "pid")
             if hit is not None:
                 n = hit.node
-                if (not in_bg and step.replace and self.cfg.prefer_ax_actions and n is not None and n.is_text_input
+                if (allow_ax_val and step.replace and self.cfg.prefer_ax_actions and n is not None and n.is_text_input
                         and not bundle.startswith(NO_AX_VALUE_BUNDLES)):
                     _guard_input()
                     if not ax.set_value(n, text) or ax.get_value_str(n) != text:
@@ -1639,12 +1665,19 @@ class Agent:
                 time.sleep(0.025)  # let focus land
             if step.replace:
                 _guard_input()
-                inp.hotkey("cmd", "a")
+                pid_sel = getattr(getattr(sess, "backend_obj", None), "pid", None) if (in_bg and sess is not None and sess.backend == "pid") else None
+                if not (pid_sel and ax.press_menu_shortcut(pid_sel, ("cmd", "a"))):
+                    inp.hotkey("cmd", "a")
                 time.sleep(0.02)  # let Cmd+A settle before first typed/pasted char
             _guard_input()
             return "type-" + inp.type_text(text, self.cfg.paste_threshold_chars), None
         if a == "hotkey":
             _guard_input()
+            if in_bg and sess is not None and sess.backend == "pid":
+                pid_hk = getattr(getattr(sess, "backend_obj", None), "pid", None)
+                if pid_hk and ax.press_menu_shortcut(pid_hk, step.keys):
+                    self.safety.note_inject()
+                    return "ax-menu-hotkey", None
             inp.hotkey(*step.keys)
             return "hotkey", None
         if a == "scroll":
@@ -2087,6 +2120,14 @@ class Agent:
                 if steps is not None:
                     success = self._run_steps(steps, history, traj)
                 else:
+                    if bg_sess is not None and not self.planner.ep.enabled:
+                        skipped_route = scripting.route_task(task) if self.cfg.auto_script else None
+                        if skipped_route is not None:
+                            raise RuntimeError(
+                                f"Active isolated {bg_sess.backend!r} session skips host S0 auto-script "
+                                f"({skipped_route.category}); configure FASTCUA_PLANNER_MODEL to run inside the session, "
+                                "or stop the session / pass --backend desktop for host scripting."
+                            )
                     success = self._plan_loop(task, history, traj)
             fully_replayed = replay_stats[1] > 0 and replay_stats[0] == replay_stats[1]
             if success and traj and use_skills and not fully_replayed:

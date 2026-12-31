@@ -452,6 +452,8 @@ _CHROMIUM_BUNDLES = {
 
 _PLIST_CACHE: dict[str, tuple[bool, str | None]] = {}
 _CDP_CACHE: tuple[float, int | None] = (0.0, None)
+_SCRIPTABILITY_CACHE: dict[tuple[str, str, int | None, bool], tuple[float, ScriptCapability]] = {}
+_SCRIPTABILITY_TTL_S = 15.0
 
 
 def _find_app_bundle_path(app: str, bundle: str, pid: int | None = None) -> Path | None:
@@ -540,6 +542,12 @@ def probe_app_scriptability(
     check_cdp: bool = True,
 ) -> ScriptCapability:
     """Detect whether the given macOS app supports AppleScript/JXA/CDP scripting."""
+    cache_key = (app or "", bundle or "", pid, bool(check_cdp))
+    now = time.monotonic()
+    cached = _SCRIPTABILITY_CACHE.get(cache_key)
+    if cached is not None and (now - cached[0]) < _SCRIPTABILITY_TTL_S:
+        return cached[1]
+
     b_low = (bundle or "").strip().lower()
     a_low = (app or "").strip().lower()
     if a_low.endswith(".app"):
@@ -576,7 +584,7 @@ def probe_app_scriptability(
         if cdp_port is not None and "cdp" not in methods:
             methods.append("cdp")
 
-    return ScriptCapability(
+    cap = ScriptCapability(
         app=app,
         bundle=bundle,
         scriptable=scriptable,
@@ -585,6 +593,10 @@ def probe_app_scriptability(
         cdp_port=cdp_port,
         hint=hint,
     )
+    if len(_SCRIPTABILITY_CACHE) > 128:
+        _SCRIPTABILITY_CACHE.clear()
+    _SCRIPTABILITY_CACHE[cache_key] = (now, cap)
+    return cap
 
 
 # ------------------------------------------------------------------ Layer C: Safe osascript executor

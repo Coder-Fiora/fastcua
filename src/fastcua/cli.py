@@ -198,14 +198,17 @@ def _ensure_daemon(*, check_fresh: bool = False) -> bool:
 
 # ------------------------------------------------------------------ heavy commands (lazy imports)
 
-def _bench(fn, n=10):
+def _bench(fn, n=10, *, max_total_s: float = 8.0):
     import statistics
     ts = []
     out = None
-    for _ in range(n):
+    t_start = time.monotonic()
+    for i in range(n):
         t = time.monotonic()
         out = fn()
         ts.append((time.monotonic() - t) * 1000)
+        if i >= 0 and (time.monotonic() - t_start) >= max_total_s:
+            break
     return statistics.median(ts), out
 
 
@@ -395,11 +398,15 @@ def _print_observation(cfg, *, p=None, full: bool = False, ocr_mode: str = "auto
 
 
 def cmd_doctor(args, cfg, agent=None) -> int:
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
     import Quartz
     from . import ax, ocr
     from .capture import capture, capture_active_window, frontmost_window, is_screen_locked, monitors
 
-    print("== permissions ==")
+    print("== permissions ==", flush=True)
     from . import scripting
     sr = bool(Quartz.CGPreflightScreenCaptureAccess())
     tr = ax.is_trusted(prompt=args.prompt)
@@ -472,10 +479,19 @@ def cmd_doctor(args, cfg, agent=None) -> int:
     ms, _ = _bench(lambda: ocr.recognize(fr, ("en-US",), False), 3)
     print(f"  OCR fast/en (window)   : {ms:6.1f} ms")
     if tr:
-        ms, nodes = _bench(lambda: ax.snapshot(info.get("pid"), include_menubar=False,
-                                               bundle=info.get("bundle", ""), use_native=cfg.use_native,
-                                               max_nodes=cfg.ax_max_nodes, time_budget_s=2.0), 3)
-        print(f"  AX snapshot (window)   : {ms:6.1f} ms  ({len(nodes)} nodes)")
+        try:
+            ms, nodes = _bench(
+                lambda: ax.snapshot(
+                    info.get("pid"), include_menubar=False,
+                    bundle=info.get("bundle", ""), use_native=cfg.use_native,
+                    max_nodes=cfg.ax_max_nodes, time_budget_s=1.0,
+                ),
+                3,
+                max_total_s=4.0,
+            )
+            print(f"  AX snapshot (window)   : {ms:6.1f} ms  ({len(nodes)} nodes)", flush=True)
+        except Exception as e:
+            print(f"  AX snapshot (window)   : ERROR ({e})", flush=True)
     print("== models ==")
     print(f"  L2 planner : {cfg.planner.model or 'NOT SET (FASTCUA_PLANNER_MODEL)'} @ {cfg.planner.base_url}")
     if cfg.grounder.enabled:
@@ -1300,7 +1316,8 @@ def dispatch(argv=None, cfg=None, agent=None) -> int:
     }[args.cmd](args, cfg, agent)
 
 
-_DAEMON_CMDS = {"session", "observe", "act", "locate", "run", "live", "replay"}
+_DAEMON_CMDS = {"session", "observe", "act", "locate", "run", "live", "replay", "probe", "cdp"}
+_SESSION_SCOPED_CMDS = {"observe", "act", "locate", "run", "live", "replay"}
 
 
 def main(argv=None) -> int:
@@ -1317,7 +1334,7 @@ def main(argv=None) -> int:
     explicit_desktop = getattr(args, "backend", None) == "desktop"
     active_marker = (
         None
-        if (args.cmd == "session" or explicit_desktop or args.cmd not in _DAEMON_CMDS)
+        if (explicit_desktop or args.cmd not in _SESSION_SCOPED_CMDS)
         else _read_active_session_marker()
     )
     if isinstance(active_marker, dict) and active_marker.get("state") == "disconnected":
@@ -1428,6 +1445,7 @@ def main(argv=None) -> int:
                         args.cmd in ("session", "act", "run", "live", "replay")
                         or (args.cmd == "observe" and _has_session_start_flags(args))
                         or (args.cmd == "locate" and (getattr(args, "click", False) or getattr(args, "move", False)))
+                        or (args.cmd == "cdp" and getattr(args, "op", "dom") in ("click", "type", "navigate", "eval"))
                     )
                     if is_side_effecting:
                         print(f"■ daemon RPC failed ({e}); refusing to re-execute side-effecting command '{args.cmd}'")

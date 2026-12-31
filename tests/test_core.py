@@ -747,6 +747,7 @@ def test_wave2_safety_skills_telemetry_agent_cli_regressions(monkeypatch, tmp_pa
     assert "invalid input" in capsys.readouterr().out
 
     # CLI refuses re-executing side-effecting act after daemon timeout
+    monkeypatch.setenv("FASTCUA_HOME_DIR", str(tmp_path / ".fastcua"))
     monkeypatch.setattr(cli_mod, "_ensure_daemon", lambda: True)
     monkeypatch.setattr(cli_mod, "_rpc", lambda *a, **kw: (_ for _ in ()).throw(TimeoutError("rpc timed out")))
     called = {"dispatch": 0}

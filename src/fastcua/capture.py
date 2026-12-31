@@ -254,6 +254,25 @@ def frontmost_window() -> tuple[Rect | None, dict]:
     front_name = str(front_app.localizedName() or "") if front_app is not None else ""
     front_bundle = str(front_app.bundleIdentifier() or "") if front_app is not None else ""
 
+    # Cross-check live focused app via system-wide AX to avoid stale NSWorkspace cache in daemon threads.
+    try:
+        import ApplicationServices as AS
+        if bool(AS.AXIsProcessTrusted()):
+            sys_el = AS.AXUIElementCreateSystemWide()
+            AS.AXUIElementSetMessagingTimeout(sys_el, 0.05)
+            err_app, ax_app = AS.AXUIElementCopyAttributeValue(sys_el, "AXFocusedApplication", None)
+            if err_app == 0 and ax_app is not None:
+                err_pid, ax_pid = AS.AXUIElementGetPid(ax_app, None)
+                if err_pid == 0 and ax_pid and int(ax_pid) > 0 and int(ax_pid) != front_pid:
+                    ra_ax = NSRunningApplication.runningApplicationWithProcessIdentifier_(int(ax_pid))
+                    if ra_ax is not None:
+                        front_app = ra_ax
+                        front_pid = int(ax_pid)
+                        front_name = str(ra_ax.localizedName() or "")
+                        front_bundle = str(ra_ax.bundleIdentifier() or "")
+    except Exception:
+        pass
+
     if is_screen_locked():
         return None, {"pid": front_pid, "app": front_name or "loginwindow",
                       "bundle": front_bundle or "com.apple.loginwindow", "window_title": "", "locked": True}

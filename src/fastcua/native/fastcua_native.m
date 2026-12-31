@@ -627,6 +627,7 @@ FcAxSnapshotResult *fc_ax_snapshot(
                 for (CFIndex i = 0; i < cnt && i < 16; i++) {
                     CFTypeRef c = CFArrayGetValueAtIndex(arr, i);
                     if (!c || CFGetTypeID(c) != AXUIElementGetTypeID()) continue;
+                    AXUIElementSetMessagingTimeout((AXUIElementRef)c, 0.12f);
                     CFArrayRef rsv = NULL;
                     if (AXUIElementCopyMultipleAttributeValues((AXUIElementRef)c, rsNames, 0, &rsv) == kAXErrorSuccess && rsv && CFArrayGetCount(rsv) == 2) {
                         char rb[64], srb[64];
@@ -647,6 +648,7 @@ FcAxSnapshotResult *fc_ax_snapshot(
                 for (CFIndex i = 0; i < cnt && i < 4; i++) {
                     CFTypeRef w = CFArrayGetValueAtIndex(arr, i);
                     if (!w || CFGetTypeID(w) != AXUIElementGetTypeID()) continue;
+                    AXUIElementSetMessagingTimeout((AXUIElementRef)w, 0.12f);
                     CFTypeRef sr = NULL;
                     if (AXUIElementCopyAttributeValue((AXUIElementRef)w, CFSTR("AXSubrole"), &sr) == kAXErrorSuccess && sr) {
                         char srb[64];
@@ -708,6 +710,7 @@ FcAxSnapshotResult *fc_ax_snapshot(
         AXUIElementRef el = cur.el;
         visited++;
 
+        AXUIElementSetMessagingTimeout(el, 0.12f);
         CFArrayRef vals = NULL;
         AXError err = AXUIElementCopyMultipleAttributeValues(el, nodeAttrNames, 0, &vals);
         if (err != kAXErrorSuccess || !vals || CFArrayGetCount(vals) < 9) {
