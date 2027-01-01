@@ -21,6 +21,7 @@ from .agent import Agent
 from .config import Config
 
 IDLE_TIMEOUT_S = 1800  # auto-exit after 30 min idle
+MAX_RPC_BYTES = 8 * 1024 * 1024
 
 
 def src_mtime() -> float:
@@ -169,6 +170,40 @@ def _safe_send(conn, obj: dict) -> None:
         pass
 
 
+def _validated_rpc_fields(req: dict) -> tuple[str, list[str], dict[str, str], str | None, float | None]:
+    """Validate untrusted RPC fields before dispatching into the CLI thread."""
+    op = req.get("op", "cli")
+    if not isinstance(op, str):
+        raise ValueError("bad request: op must be a string")
+
+    argv = req.get("argv", [])
+    if argv is None:
+        argv = []
+    if not isinstance(argv, list) or any(not isinstance(arg, str) for arg in argv):
+        raise ValueError("bad request: argv must be a list of strings")
+
+    env = req.get("env", {})
+    if env is None:
+        env = {}
+    if not isinstance(env, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str)
+        for key, value in env.items()
+    ):
+        raise ValueError("bad request: env must be a string mapping")
+
+    cwd = req.get("cwd")
+    if cwd is not None and not isinstance(cwd, str):
+        raise ValueError("bad request: cwd must be a string")
+
+    want_mtime = req.get("mtime")
+    if want_mtime is not None:
+        try:
+            want_mtime = float(want_mtime)
+        except (TypeError, ValueError):
+            raise ValueError("bad request: mtime must be numeric") from None
+    return op, argv, env, cwd, want_mtime
+
+
 def serve(home: Path | None = None) -> int:
     from . import cli
 
@@ -197,6 +232,10 @@ def serve(home: Path | None = None) -> int:
     my_sock_ino = sp.stat().st_ino
     my_pid = os.getpid()
     pp.write_text(json.dumps({"pid": my_pid, "mtime": boot_mtime, "ino": my_sock_ino}))
+    try:
+        os.chmod(pp, 0o600)
+    except OSError:
+        pass
 
     def _sig(*_):
         shutdown_reason[0] = "daemon_signal"
@@ -247,6 +286,9 @@ def serve(home: Path | None = None) -> int:
                     if not chunk:
                         break
                     raw += chunk
+                    if len(raw) > MAX_RPC_BYTES:
+                        _safe_send(conn, {"code": 1, "out": "bad request: payload too large\n"})
+                        return
                 if not raw:
                     return
                 req = json.loads(raw.decode())
@@ -257,7 +299,11 @@ def serve(home: Path | None = None) -> int:
                 _safe_send(conn, {"code": 1, "out": f"bad request: {e}"})
                 return
 
-            op = req.get("op", "cli")
+            try:
+                op, argv, env, cwd, want_mtime = _validated_rpc_fields(req)
+            except ValueError as exc:
+                _safe_send(conn, {"code": 1, "out": f"{exc}\n"})
+                return
             if op == "ping":
                 _safe_send(conn, {"ok": True, "pid": os.getpid(), "mtime": boot_mtime})
                 return
@@ -267,15 +313,13 @@ def serve(home: Path | None = None) -> int:
                 stop_ev.set()
                 return
 
-            want_mtime = req.get("mtime")
-            if want_mtime is not None and abs(float(want_mtime) - boot_mtime) >= 1e-3:
+            if want_mtime is not None and abs(want_mtime - boot_mtime) >= 1e-3:
                 shutdown_reason[0] = "daemon_stale_restart"
                 _safe_send(conn, {"stale": True})
                 stop_ev.set()
                 return
 
             epoch = agent.safety.stop_epoch
-            argv = req.get("argv") or []
             pos = [a for a in argv if not a.startswith("-")]
             if len(pos) >= 2 and pos[0] == "session" and pos[1] in ("status", "takeover", "resume", "stop", "wait-resume"):
                 sub = pos[1]
@@ -333,7 +377,7 @@ def serve(home: Path | None = None) -> int:
                             stopped_now = True
                         else:
                             try:
-                                with _temp_env(req.get("env") or {}):
+                                with _temp_env(env):
                                     cfg_w = Config()
                                     agent.configure(cfg_w)
                                     sess.consume_user_intervened()
@@ -375,8 +419,6 @@ def serve(home: Path | None = None) -> int:
                     _safe_send(conn, {"code": 0, "out": "session stopped\n" if closed else "no active background session\n"})
                     return
 
-            env = req.get("env") or {}
-            cwd = req.get("cwd")
             expected_sid = req.get("expected_session_id")
             buf = io.StringIO()
             rc = 0
@@ -394,55 +436,64 @@ def serve(home: Path | None = None) -> int:
                 )
             )
             with exec_lock:
-                agent.finish_session_stop()
-                if epoch != agent.safety.stop_epoch:
-                    _safe_send(conn, {"code": 1, "out": "■ request cancelled by session stop\n"})
-                    return
-                if expected_sid:
-                    cur_sess = agent.bg_session
-                    if cur_sess is None or cur_sess.session_id != expected_sid or not cur_sess.is_alive():
-                        # A late client is not authoritative about the current target.
-                        # Only publish a disconnect for an actual lost session.
-                        if cur_sess is not None and cur_sess.session_id == expected_sid:
-                            _sync_marker()
-                        _safe_send(conn, {
-                            "code": 1,
-                            "out": "■ background session lost or daemon restarted; refusing desktop fallback\n",
-                        })
-                        return
+                # `os.chdir` is process-global. Restore it after each RPC so a
+                # request from one client cannot change later daemon requests.
+                cwd_before = os.getcwd()
                 try:
-                    if cwd and os.path.isdir(cwd):
-                        os.chdir(cwd)
-                    with agent.safety.request(epoch), _temp_env(env):
-                        cfg = Config()
-                        owner = req.get("preview_owner_pid")
-                        cfg.preview_owner_pid = owner if type(owner) is int and 1 < owner < 2**31 else 0
-                        agent.configure(cfg)
-                        # Reuse fresh Perception across observe -> act/locate within TTL on same window
-                        cmd_name = next((a for a in argv if not a.startswith("-")), "")
-                        if cmd_name in ("act", "locate"):
-                            agent.try_reuse_perc(cfg.daemon_perc_ttl_s)
-                        else:
-                            agent.perc = None
-                        agent.log = None   # never leak a closed RunLog across RPC calls
-                        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-                            rc = cli.dispatch(argv, cfg, agent=agent)
-                except SystemExit as e:
-                    rc = int(e.code) if isinstance(e.code, int) else (1 if e.code else 0)
-                except Exception as e:
-                    import traceback
-                    buf.write(f"daemon error: {e}\n")
-                    traceback.print_exc(file=sys.stderr)
-                    rc = 1
-                finally:
-                    if agent.finish_session_stop():
+                    agent.finish_session_stop()
+                    if epoch != agent.safety.stop_epoch:
+                        _safe_send(conn, {"code": 1, "out": "■ request cancelled by session stop\n"})
+                        return
+                    if expected_sid:
+                        cur_sess = agent.bg_session
+                        if cur_sess is None or cur_sess.session_id != expected_sid or not cur_sess.is_alive():
+                            # A late client is not authoritative about the current target.
+                            # Only publish a disconnect for an actual lost session.
+                            if cur_sess is not None and cur_sess.session_id == expected_sid:
+                                _sync_marker()
+                            _safe_send(conn, {
+                                "code": 1,
+                                "out": "■ background session lost or daemon restarted; refusing desktop fallback\n",
+                            })
+                            return
+                    try:
+                        if cwd and os.path.isdir(cwd):
+                            os.chdir(cwd)
+                        with agent.safety.request(epoch), _temp_env(env):
+                            cfg = Config()
+                            owner = req.get("preview_owner_pid")
+                            cfg.preview_owner_pid = owner if type(owner) is int and 1 < owner < 2**31 else 0
+                            agent.configure(cfg)
+                            # Reuse fresh Perception across observe -> act/locate within TTL on same window
+                            cmd_name = next((a for a in argv if not a.startswith("-")), "")
+                            if cmd_name in ("act", "locate"):
+                                agent.try_reuse_perc(cfg.daemon_perc_ttl_s)
+                            else:
+                                agent.perc = None
+                            agent.log = None   # never leak a closed RunLog across RPC calls
+                            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                                rc = cli.dispatch(argv, cfg, agent=agent)
+                    except SystemExit as e:
+                        rc = int(e.code) if isinstance(e.code, int) else (1 if e.code else 0)
+                    except Exception as e:
+                        import traceback
+                        buf.write(f"daemon error: {e}\n")
+                        traceback.print_exc(file=sys.stderr)
                         rc = 1
-                        buf.write("■ request cancelled by session stop\n")
-                        explicit_close = True
-                    stopped_by_user = bool(agent.bg_session is not None and agent.bg_session.stopped_by_user)
-                    if stopped_by_user:
-                        agent.close_session()
-                    _sync_marker(allow_unlink=explicit_close or stopped_by_user)
+                    finally:
+                        if agent.finish_session_stop():
+                            rc = 1
+                            buf.write("■ request cancelled by session stop\n")
+                            explicit_close = True
+                        stopped_by_user = bool(agent.bg_session is not None and agent.bg_session.stopped_by_user)
+                        if stopped_by_user:
+                            agent.close_session()
+                        _sync_marker(allow_unlink=explicit_close or stopped_by_user)
+                finally:
+                    try:
+                        os.chdir(cwd_before)
+                    except OSError:
+                        pass
             _safe_send(conn, {"code": rc, "out": buf.getvalue()})
 
     try:

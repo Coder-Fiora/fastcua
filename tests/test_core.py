@@ -780,6 +780,24 @@ def test_wave3_daemon_pool_actions_skills_regressions(monkeypatch, tmp_path):
             raise BrokenPipeError("client disconnected")
     daemon_mod._safe_send(_DeadConn(), {"ok": True})
 
+    # RPC input is untrusted. Validate shape before touching argv, env, cwd, or mtime.
+    fields = daemon_mod._validated_rpc_fields({
+        "op": "cli",
+        "argv": ["observe"],
+        "env": {"FASTCUA_TEST_FLAG": "1"},
+        "cwd": str(tmp_path),
+        "mtime": "1.25",
+    })
+    assert fields == ("cli", ["observe"], {"FASTCUA_TEST_FLAG": "1"}, str(tmp_path), 1.25)
+    for bad in (
+        {"argv": ["observe", 1]},
+        {"env": {"FASTCUA_TEST_FLAG": 1}},
+        {"cwd": 123},
+        {"mtime": "invalid"},
+    ):
+        with pytest.raises(ValueError, match="bad request"):
+            daemon_mod._validated_rpc_fields(bad)
+
     # 2. Actions: del / opt aliases, trailing space filtering, empty error
     inp = Input()
     posted = []
